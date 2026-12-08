@@ -1,0 +1,34 @@
+name: Build iPhone IPA
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for iPhone
+        run: |
+          xcodebuild -version
+          xcodebuild -project Podhod.xcodeproj -target Podhod \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$PWD/build" build
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          test -f build/Podhod.app/Info.plist
+          test -x build/Podhod.app/Podhod
+          mkdir -p Payload
+          ditto build/Podhod.app Payload/Podhod.app
+          ditto -c -k --keepParent Payload Podhod.ipa
+          unzip -t Podhod.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Podhod-iPhone
+          path: Podhod.ipa
+          if-no-files-found: error
