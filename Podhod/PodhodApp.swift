@@ -1,7 +1,36 @@
 import SwiftUI
 import Charts
 import UniformTypeIdentifiers
-import UIKit
+import Foundation
+
+enum MuscleGroup: String, CaseIterable {
+    case chest = "Грудь", back = "Спина", legs = "Ноги", shoulders = "Плечи"
+    case arms = "Руки", core = "Кор", other = "Другое"
+
+    var icon: String {
+        switch self {
+        case .chest: "figure.strengthtraining.traditional"
+        case .back: "figure.rower"
+        case .legs: "figure.strengthtraining.functional"
+        case .shoulders: "figure.arms.open"
+        case .arms: "dumbbell"
+        case .core: "figure.core.training"
+        case .other: "ellipsis.circle"
+        }
+    }
+
+    var suggestions: [(name: String, bodyweight: Bool)] {
+        switch self {
+        case .chest: [("Жим штанги лёжа", false), ("Отжимания", true), ("Жим гантелей под наклоном", false), ("Сведение рук в кроссовере", false), ("Пуловер с гантелью", false)]
+        case .back: [("Подтягивания", true), ("Тяга штанги в наклоне", false), ("Тяга верхнего блока", false), ("Тяга гантели к поясу", false), ("Гиперэкстензия", true)]
+        case .legs: [("Приседания со штангой", false), ("Выпады", true), ("Жим ногами", false), ("Румынская тяга", false), ("Подъём на носки", true)]
+        case .shoulders: [("Жим гантелей стоя", false), ("Разведения гантелей в стороны", false), ("Подъём гантелей перед собой", false), ("Обратные разведения", false), ("Тяга к подбородку", false)]
+        case .arms: [("Подъём штанги на бицепс", false), ("Молотки", false), ("Французский жим", false), ("Разгибание рук на блоке", false), ("Отжимания на брусьях", true)]
+        case .core: [("Скручивания", true), ("Планка", true), ("Подъём ног в висе", true), ("Русские повороты", true), ("Жук", true)]
+        case .other: [("Фермерская прогулка", false), ("Махи гирей", false), ("Бёрпи", true), ("Прыжки на тумбу", true), ("Прыжки на скакалке", true)]
+        }
+    }
+}
 
 struct LiftSet: Codable, Identifiable {
     var id = UUID()
@@ -17,12 +46,13 @@ struct Exercise: Codable, Identifiable {
     var muscle: String? = nil
 
     var icon: String {
-        switch muscle {
-        case "Ноги": "figure.strengthtraining.functional"
-        case "Спина": "figure.pull.up"
-        case "Кор": "figure.core.training"
-        default: "dumbbell"
-        }
+        (muscle.flatMap(MuscleGroup.init(rawValue:)) ?? .other).icon
+    }
+
+    var nameKey: String {
+        name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                     locale: Locale(identifier: "ru_RU"))
     }
 
     var templateCopy: Exercise {
@@ -40,6 +70,25 @@ struct JournalData: Codable {
     var days: [String: [Exercise]] = [:]
     var notes: [String: String] = [:]
     var templates: [TrainingTemplate] = []
+
+    mutating func removeExercise(_ id: UUID, on day: String) {
+        guard let remaining = days[day]?.filter({ $0.id != id }) else { return }
+        days[day] = remaining.isEmpty ? nil : remaining
+    }
+
+    func introducesDuplicates(comparedTo previous: JournalData) -> Bool {
+        for (day, exercises) in days {
+            let old = previous.days[day] ?? []
+            let oldNames = Dictionary(grouping: old, by: \.nameKey)
+            let oldIDs = Dictionary(grouping: old, by: \.id)
+            if Dictionary(grouping: exercises, by: \.nameKey).contains(where: {
+                $0.value.count > max(1, oldNames[$0.key]?.count ?? 0)
+            }) || Dictionary(grouping: exercises, by: \.id).contains(where: {
+                $0.value.count > max(1, oldIDs[$0.key]?.count ?? 0)
+            }) { return true }
+        }
+        return false
+    }
 }
 
 struct JournalFile: FileDocument {
@@ -65,8 +114,20 @@ struct PodhodApp: App {
 
 struct JournalView: View {
     private enum Sheet: String, Identifiable {
-        case calendar, exercise, templates, note, history, settings
+        case calendar, exercise, templates, newTemplate, note, history, settings
         var id: String { rawValue }
+    }
+
+    private enum Field: Hashable {
+        case name(day: String, exercise: UUID)
+        case weight(exercise: UUID, set: UUID)
+        case reps(exercise: UUID, set: UUID)
+
+        var exerciseID: UUID {
+            switch self {
+            case .name(_, let id), .weight(let id, _), .reps(let id, _): id
+            }
+        }
     }
 
     @State private var date = Date()
@@ -74,7 +135,6 @@ struct JournalView: View {
     @State private var name = ""
     @State private var journal = JournalData()
     @State private var templateName = ""
-    @State private var namingTemplate = false
     @State private var activeExercise: Exercise?
     @State private var undo: DeletedDay?
     @State private var undoTimer: Task<Void, Never>?
@@ -87,7 +147,10 @@ struct JournalView: View {
     @State private var confirmingRestore = false
     @State private var storageError: String?
     @State private var storageReady = false
-    @FocusState private var editing: Bool
+    @State private var pendingFocus: Field?
+    @State private var nameDrafts: [Field: String] = [:]
+    @State private var templateError: String?
+    @FocusState private var focusedField: Field?
 
     private let accent = Color(red: 0.78, green: 0.92, blue: 0.53)
     private let background = Color(red: 0.07, green: 0.08, blue: 0.07)
@@ -98,9 +161,8 @@ struct JournalView: View {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
-    private var exercises: Binding<[Exercise]> {
-        let key = dayKey
-        return Binding(get: { journal.days[key] ?? [] }, set: { update($0, for: key) })
+    private var exercises: [Exercise] {
+        journal.days[dayKey] ?? []
     }
 
     private var previousDay: String? {
@@ -113,34 +175,7 @@ struct JournalView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    dateBar
-                    if exercises.wrappedValue.isEmpty {
-                        Button {
-                            if let previousDay, let previous = journal.days[previousDay] {
-                                exercises.wrappedValue = previous.map(\.templateCopy)
-                            }
-                        } label: {
-                            Label("Повторить прошлую тренировку", systemImage: "doc.on.doc")
-                                .font(.subheadline)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.vertical, 12)
-                        .disabled(previousDay == nil || !storageReady)
-                        .opacity(previousDay == nil ? 0 : 1)
-                    }
-                    if let note = journal.notes[dayKey], !note.isEmpty {
-                        Button { sheet = .note } label: {
-                            Label(note, systemImage: "note.text")
-                        }.buttonStyle(.plain)
-                    }
-                    ForEach(exercises) { exercise in
-                        exerciseCard(exercise)
-                    }
-                }
-                .padding(20)
-            }
+            workoutScroll
             .scrollDismissesKeyboard(.interactively)
             .background(background)
             .navigationTitle("Подход")
@@ -152,7 +187,7 @@ struct JournalView: View {
                         Button("Отменить") { restore(undo) }
                     }.padding().background(panel)
                 }
-                if !editing {
+                if focusedField == nil {
                     Button {
                         name = ""
                         sheet = .exercise
@@ -171,58 +206,33 @@ struct JournalView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { dayMenu }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { sheet = .settings } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("Настройки")
+                        .disabled(!storageReady)
+                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Готово") { editing = false }
+                    Button(nextField == nil ? "Готово" : "Далее", action: advanceFocus)
                 }
             }
         }
         .preferredColorScheme(.dark)
         .tint(accent)
         .environment(\.locale, Locale(identifier: "ru_RU"))
+        .onChange(of: focusedField) { previous, _ in
+            if let previous { commitName(previous) }
+        }
+        .onChange(of: dayKey) {
+            focusedField = nil
+            pendingFocus = nil
+        }
         .sheet(item: $sheet, onDismiss: {
             let action = afterSheetDismiss
             afterSheetDismiss = nil
             action?()
         }) { item in
-            switch item {
-            case .calendar:
-                DatePicker("Дата тренировки", selection: $date, displayedComponents: .date)
-                    .datePickerStyle(.graphical)
-                    .padding(20)
-                    .safeAreaInset(edge: .bottom) {
-                        Button("Готово") { sheet = nil }
-                            .padding()
-                    }
-                    .presentationDetents([.medium, .large])
-            case .exercise:
-                ExerciseEntry(name: $name) { muscle, bodyweight in
-                    let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !title.isEmpty else { return }
-                    exercises.wrappedValue.append(Exercise(name: title, bodyweight: bodyweight, muscle: muscle))
-                    sheet = nil
-                }
-                .presentationDetents([.large])
-            case .templates: templateList
-            case .note:
-                sheetPage("Заметка") {
-                    TextEditor(text: Binding(get: { journal.notes[dayKey] ?? "" }, set: { value in
-                        var updated = journal
-                        updated.notes[dayKey] = value.isEmpty ? nil : value
-                        _ = save(updated)
-                    })).padding()
-                }
-            case .history:
-                if let activeExercise { history(activeExercise) }
-            case .settings:
-                sheetPage("Настройки") {
-                    List {
-                        Button("Сохранить резервную копию") { dismissThen { export(journal, as: "Podhod-backup") } }
-                        Button("Импортировать файл") { dismissThen { importing = true } }
-                    }
-                }
-            }
+            sheetContent(item)
         }
         .task { load() }
         .fileExporter(isPresented: $exporting, document: file, contentType: .json, defaultFilename: filename) {
@@ -231,21 +241,16 @@ struct JournalView: View {
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json], onCompletion: importFile)
         .confirmationDialog("Заменить текущий дневник резервной копией?", isPresented: $confirmingRestore, titleVisibility: .visible) {
             Button("Восстановить", role: .destructive) {
-                if let pendingRestore { _ = save(pendingRestore) }
+                if let pendingRestore {
+                    if pendingRestore.introducesDuplicates(comparedTo: JournalData()) {
+                        storageError = "В резервной копии есть повторяющиеся упражнения за один день."
+                    } else {
+                        _ = save(pendingRestore)
+                    }
+                }
                 pendingRestore = nil
             }
             Button("Отмена", role: .cancel) { pendingRestore = nil }
-        }
-        .alert("Новый шаблон", isPresented: $namingTemplate) {
-            TextField("Название", text: $templateName)
-            Button("Сохранить") {
-                let title = templateName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty else { return }
-                var updated = journal
-                updated.templates.append(.init(name: title, exercises: exercises.wrappedValue.map(\.templateCopy)))
-                _ = save(updated)
-            }
-            Button("Отмена", role: .cancel) {}
         }
         .alert("Дневник", isPresented: Binding(
             get: { storageError != nil },
@@ -257,22 +262,124 @@ struct JournalView: View {
         }
     }
 
+    private var workoutScroll: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    VStack(spacing: 6) {
+                        dateBar
+                        HStack {
+                            Text("Тренировка")
+                                .font(.title3.weight(.semibold))
+                                .accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            dayMenu
+                        }
+                    }
+                    if exercises.isEmpty, previousDay != nil {
+                        Button {
+                            if let previousDay, let previous = journal.days[previousDay] {
+                                update(previous.map(\.templateCopy), for: dayKey)
+                            }
+                        } label: {
+                            Label("Повторить прошлую тренировку", systemImage: "doc.on.doc")
+                                .font(.subheadline)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.vertical, 12)
+                        .disabled(!storageReady)
+                    }
+                    if let note = journal.notes[dayKey], !note.isEmpty {
+                        Button { sheet = .note } label: {
+                            Label(note, systemImage: "note.text")
+                        }.buttonStyle(.plain)
+                    }
+                    let key = dayKey
+                    ForEach(journal.days[key] ?? []) { exercise in
+                        exerciseCard(exercise, on: key)
+                    }
+                    .id(key)
+                }
+                .padding(20)
+            }
+            .onChange(of: focusedField) {
+                scrollToFocusedField(using: proxy)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                scrollToFocusedField(using: proxy)
+            }
+        }
+    }
+
+    private func scrollToFocusedField(using proxy: ScrollViewProxy) {
+        guard let focusedField else { return }
+        withAnimation { proxy.scrollTo(focusedField) }
+    }
+
+    @ViewBuilder private func sheetContent(_ item: Sheet) -> some View {
+        switch item {
+        case .calendar:
+            DatePicker("Дата тренировки", selection: $date, displayedComponents: .date)
+                .datePickerStyle(.graphical)
+                .padding(20)
+                .safeAreaInset(edge: .bottom) {
+                    Button("Готово") { sheet = nil }
+                        .padding()
+                }
+                .presentationDetents([.medium, .large])
+        case .exercise:
+            ExerciseEntry(name: $name) { muscle, bodyweight in
+                let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { return nil }
+                let candidate = Exercise(name: title, bodyweight: bodyweight, muscle: muscle)
+                var updated = journal
+                updated.days[dayKey, default: []].append(candidate)
+                if save(updated, reportError: false) {
+                    sheet = nil
+                    return nil
+                }
+                return updated.introducesDuplicates(comparedTo: journal)
+                    ? Self.duplicateMessage : "Не удалось сохранить упражнение."
+            }
+            .presentationDetents([.large])
+        case .templates: templateList
+        case .newTemplate: templateNameSheet
+        case .note:
+            sheetPage("Заметка") {
+                TextEditor(text: Binding(get: { journal.notes[dayKey] ?? "" }, set: { value in
+                    var updated = journal
+                    updated.notes[dayKey] = value.isEmpty ? nil : value
+                    _ = save(updated)
+                })).padding()
+            }
+        case .history:
+            if let activeExercise { history(activeExercise) }
+        case .settings:
+            sheetPage("Настройки") {
+                List {
+                    Button("Сохранить резервную копию") { dismissThen { export(journal, as: "Podhod-backup") } }
+                    Button("Импортировать файл") { dismissThen { importing = true } }
+                }
+            }
+        }
+    }
+
     private var dateBar: some View {
         HStack {
             dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
             Spacer()
             Button {
-                editing = false
+                finishEditing()
                 sheet = .calendar
             } label: {
-                Label(date.formatted(.dateTime.day().month(.wide).year()), systemImage: "calendar")
+                Text(date.formatted(.dateTime.day().month(.wide).year()))
                     .font(.subheadline.weight(.semibold))
             }
             .buttonStyle(.plain)
             Spacer()
             dayArrow(1, icon: "chevron.right", label: "Следующий день")
         }
-        .padding(4)
+        .padding(.horizontal, 4)
         .background(panel, in: RoundedRectangle(cornerRadius: 16))
     }
 
@@ -284,46 +391,65 @@ struct JournalView: View {
 
     private var dayMenu: some View {
         Menu {
-            Button("Шаблоны", systemImage: "bookmark") { sheet = .templates }
-            Button("Сохранить как шаблон", systemImage: "bookmark.fill") {
-                templateName = ""
-                namingTemplate = true
-            }.disabled(exercises.wrappedValue.isEmpty)
-            if let image = shareImage() {
-                ShareLink(item: Image(uiImage: image), preview: SharePreview("Тренировка", image: Image(uiImage: image))) {
-                    Label("Поделиться картинкой", systemImage: "square.and.arrow.up")
-                }
+            Button("Добавить упражнения из шаблона", systemImage: "bookmark") {
+                finishEditing()
+                templateError = nil
+                sheet = .templates
             }
-            Button("Заметка", systemImage: "note.text") { sheet = .note }
-            Button("Настройки", systemImage: "gearshape") { sheet = .settings }
+            Button("Сохранить тренировку как шаблон", systemImage: "bookmark.fill") {
+                templateName = ""
+                finishEditing()
+                sheet = .newTemplate
+            }.disabled(exercises.isEmpty)
+            Button("Заметка к тренировке", systemImage: "note.text") { sheet = .note }
             Button(role: .destructive, action: deleteDay) {
                 Label("Удалить тренировку", systemImage: "trash")
             }
-                .disabled(exercises.wrappedValue.isEmpty && journal.notes[dayKey] == nil)
-        } label: { Image(systemName: "ellipsis.circle") }
+            .disabled(exercises.isEmpty && journal.notes[dayKey] == nil)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Действия с тренировкой")
         .disabled(!storageReady)
     }
 
-    @MainActor private func shareImage() -> UIImage? {
-        let current = exercises.wrappedValue
-        guard !current.isEmpty else { return nil }
-        let renderer = ImageRenderer(content:
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Подход").font(.largeTitle.bold())
-                Text(date.formatted(.dateTime.day().month(.wide).year()))
-                ForEach(current) { exercise in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(exercise.name, systemImage: exercise.icon).font(.headline)
-                        ForEach(exercise.sets.filter { (Int($0.reps) ?? 0) > 0 }) { set in
-                            Text(exercise.bodyweight == true ? "\(set.reps) повт." : "\(set.weight) кг × \(set.reps)")
-                        }
-                    }
+
+    private var templateNameSheet: some View {
+        NavigationStack {
+            Form {
+                TextField("Название", text: $templateName)
+                    .font(.body)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 48)
+                    .submitLabel(.done)
+                    .onSubmit(saveNamedTemplate)
+            }
+            .navigationTitle("Новый шаблон")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { sheet = nil }
                 }
-            }.padding(24).frame(width: 350, alignment: .leading)
-                .foregroundStyle(.white).background(background)
-        )
-        renderer.scale = 2
-        return renderer.uiImage
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить", action: saveNamedTemplate)
+                        .disabled(templateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func saveNamedTemplate() {
+        let title = templateName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        dismissThen {
+            var updated = journal
+            updated.templates.append(.init(name: title, exercises: exercises.map(\.templateCopy)))
+            _ = save(updated)
+        }
     }
 
     private func sheetPage<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -336,10 +462,18 @@ struct JournalView: View {
     private var templateList: some View {
         sheetPage("Шаблоны") {
             List {
+                if let templateError { Text(templateError).foregroundStyle(.red) }
                 ForEach(journal.templates) { template in
                     Button(template.name) {
-                        exercises.wrappedValue.append(contentsOf: template.exercises.map(\.templateCopy))
-                        sheet = nil
+                        var updated = journal
+                        updated.days[dayKey, default: []].append(contentsOf: template.exercises.map(\.templateCopy))
+                        if save(updated, reportError: false) {
+                            templateError = nil
+                            sheet = nil
+                        } else {
+                            templateError = updated.introducesDuplicates(comparedTo: journal)
+                                ? Self.duplicateMessage : "Не удалось применить шаблон."
+                        }
                     }
                     .swipeActions {
                         Button("Удалить", role: .destructive) {
@@ -390,7 +524,8 @@ struct JournalView: View {
 
     private func deleteDay() {
         let key = dayKey
-        let deleted = DeletedDay(key: key, exercises: exercises.wrappedValue, note: journal.notes[key])
+        finishEditing()
+        let deleted = DeletedDay(key: key, exercises: exercises, note: journal.notes[key])
         var updated = journal
         updated.days[key] = nil
         updated.notes[key] = nil
@@ -422,7 +557,7 @@ struct JournalView: View {
     private func history(_ exercise: Exercise) -> some View {
         let points = journal.days.keys.sorted().compactMap { day -> HistoryPoint? in
             let lifts = journal.days[day, default: []].filter {
-                $0.name.compare(exercise.name, options: .caseInsensitive) == .orderedSame &&
+                $0.nameKey == exercise.nameKey &&
                 ($0.bodyweight == true) == (exercise.bodyweight == true)
             }.flatMap(\.sets).filter { (Int($0.reps) ?? 0) > 0 }
             guard let reps = lifts.compactMap({ Int($0.reps) }).max() else { return nil }
@@ -452,16 +587,16 @@ struct JournalView: View {
         }
     }
 
-    private func moveExercise(_ id: UUID, by offset: Int) {
-        var list = exercises.wrappedValue
+    private func moveExercise(_ id: UUID, on key: String, by offset: Int) {
+        var list = journal.days[key] ?? []
         guard let index = list.firstIndex(where: { $0.id == id }), list.indices.contains(index + offset) else { return }
         list.swapAt(index, index + offset)
-        exercises.wrappedValue = list
+        update(list, for: key)
     }
 
     private func dayArrow(_ step: Int, icon: String, label: String) -> some View {
         Button {
-            editing = false
+            finishEditing()
             date = Calendar.current.date(byAdding: .day, value: step, to: date) ?? date
         } label: {
             Image(systemName: icon).frame(width: 44, height: 44)
@@ -470,20 +605,74 @@ struct JournalView: View {
         .accessibilityLabel(label)
     }
 
-    private func exerciseCard(_ exercise: Binding<Exercise>) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func editExercise(_ id: UUID, on key: String, _ edit: (inout Exercise) -> Void) {
+        var list = journal.days[key] ?? []
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+        edit(&list[index])
+        update(list, for: key)
+    }
+
+    private func finishEditing() {
+        if let focusedField { commitName(focusedField) }
+        focusedField = nil
+    }
+
+    private func commitName(_ field: Field) {
+        guard case .name(let day, let id) = field,
+              let draft = nameDrafts.removeValue(forKey: field),
+              let current = journal.days[day]?.first(where: { $0.id == id }) else { return }
+        let title = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, title != current.name else { return }
+        editExercise(id, on: day) { $0.name = title }
+    }
+
+    private func setField(_ field: WritableKeyPath<LiftSet, String>, set: LiftSet,
+                          exerciseID: UUID, on key: String) -> Binding<String> {
+        Binding {
+            let current = journal.days[key]?.first { $0.id == exerciseID }?.sets.first { $0.id == set.id }
+            return (current ?? set)[keyPath: field]
+        } set: { value in
+            editExercise(exerciseID, on: key) { exercise in
+                guard let index = exercise.sets.firstIndex(where: { $0.id == set.id }) else { return }
+                exercise.sets[index][keyPath: field] = value
+            }
+        }
+    }
+
+    private func exerciseCard(_ exercise: Exercise, on key: String) -> some View {
+        let nameField = Field.name(day: key, exercise: exercise.id)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Image(systemName: exercise.wrappedValue.icon).foregroundStyle(accent)
-                TextField("Название упражнения", text: exercise.name)
+                MuscleIcon(symbol: exercise.icon).foregroundStyle(accent)
+                TextField("Название упражнения", text: Binding(
+                    get: { nameDrafts[nameField] ?? journal.days[key]?.first { $0.id == exercise.id }?.name ?? exercise.name },
+                    set: { value in
+                        if journal.days[key]?.contains(where: { $0.id == exercise.id }) == true {
+                            nameDrafts[nameField] = value
+                        }
+                    }
+                ))
                     .font(.headline)
-                    .focused($editing)
+                    .focused($focusedField, equals: nameField)
+                    .submitLabel(.done)
+                    .onSubmit(finishEditing)
+                    .id(nameField)
                 Menu {
-                    Button("История") { activeExercise = exercise.wrappedValue; sheet = .history }
-                    Button("Выше") { moveExercise(exercise.wrappedValue.id, by: -1) }
-                    Button("Ниже") { moveExercise(exercise.wrappedValue.id, by: 1) }
+                    Button("История") {
+                        finishEditing()
+                        activeExercise = journal.days[key]?.first { $0.id == exercise.id }
+                        if activeExercise != nil { sheet = .history }
+                    }
+                    Button("Выше") { moveExercise(exercise.id, on: key, by: -1) }
+                    Button("Ниже") { moveExercise(exercise.id, on: key, by: 1) }
                     Button("Удалить упражнение", role: .destructive) {
-                        let id = exercise.wrappedValue.id
-                        exercises.wrappedValue.removeAll { $0.id == id }
+                        var updated = journal
+                        updated.removeExercise(exercise.id, on: key)
+                        guard save(updated) else { return }
+                        nameDrafts.removeValue(forKey: nameField)
+                        if focusedField?.exerciseID == exercise.id { focusedField = nil }
+                        if pendingFocus?.exerciseID == exercise.id { pendingFocus = nil }
+                        if activeExercise?.id == exercise.id { activeExercise = nil }
                     }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 44, height: 44)
@@ -491,45 +680,25 @@ struct JournalView: View {
                 .accessibilityLabel("Действия с упражнением")
             }
             Toggle("С собственным весом", isOn: Binding(
-                get: { exercise.wrappedValue.bodyweight == true },
-                set: { exercise.wrappedValue.bodyweight = $0 }
+                get: { exercise.bodyweight == true },
+                set: { value in
+                    editExercise(exercise.id, on: key) { $0.bodyweight = value }
+                    if value, let focusedField, case .weight(let id, let set) = focusedField,
+                       id == exercise.id, journal.days[key]?.first(where: { $0.id == id })?.bodyweight == true {
+                        self.focusedField = .reps(exercise: id, set: set)
+                    }
+                }
             )).font(.subheadline)
-            HStack {
-                Text("№").frame(width: 28)
-                if exercise.wrappedValue.bodyweight != true {
-                    Text("КГ").frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Text("ПОВТОРЫ").frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(width: 44, height: 1)
-            }
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .accessibilityHidden(true)
-
-            ForEach(exercise.sets) { set in
-                let id = set.wrappedValue.id
-                let number = (exercise.wrappedValue.sets.firstIndex { $0.id == id } ?? 0) + 1
-                HStack {
-                    Text(number.formatted())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28)
-                    if exercise.wrappedValue.bodyweight != true {
-                        numberField(set.weight, label: "Вес, подход \(number)", decimal: true)
-                    }
-                    numberField(set.reps, label: "Повторы, подход \(number)", decimal: false)
-                    Button(role: .destructive) {
-                        exercise.wrappedValue.sets.removeAll { $0.id == id }
-                    } label: {
-                        Image(systemName: "minus.circle").frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Удалить подход \(number)")
-                }
+            if !exercise.sets.isEmpty {
+                setsTable(exercise, on: key)
             }
 
             Button {
-                exercise.wrappedValue.sets.append(LiftSet())
+                let set = LiftSet()
+                editExercise(exercise.id, on: key) { $0.sets.append(set) }
+                guard let saved = journal.days[key]?.first(where: { $0.id == exercise.id }),
+                      saved.sets.contains(where: { $0.id == set.id }) else { return }
+                pendingFocus = firstField(in: saved, for: set)
             } label: {
                 Label("Подход", systemImage: "plus").font(.subheadline.weight(.semibold))
                     .frame(minHeight: 44)
@@ -541,15 +710,95 @@ struct JournalView: View {
         .background(panel, in: RoundedRectangle(cornerRadius: 20))
     }
 
-    private func numberField(_ value: Binding<String>, label: String, decimal: Bool) -> some View {
+    private func setsTable(_ exercise: Exercise, on key: String) -> some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("№").frame(width: 28)
+                if exercise.bodyweight != true {
+                    Text("КГ").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("ПОВТОРЫ").frame(maxWidth: .infinity, alignment: .leading)
+                Color.clear.frame(width: 44, height: 1)
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+
+            ForEach(Array(exercise.sets.enumerated()), id: \.element.id) { index, set in
+                let number = index + 1
+                let weight = Field.weight(exercise: exercise.id, set: set.id)
+                let reps = Field.reps(exercise: exercise.id, set: set.id)
+                HStack {
+                    Text(number.formatted())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28)
+                    if exercise.bodyweight != true {
+                        numberField(setField(\.weight, set: set, exerciseID: exercise.id, on: key),
+                                    field: weight, label: "Вес, подход \(number)", decimal: true)
+                    }
+                    numberField(setField(\.reps, set: set, exerciseID: exercise.id, on: key),
+                                field: reps, label: "Повторы, подход \(number)", decimal: false)
+                    Button(role: .destructive) {
+                        editExercise(exercise.id, on: key) { $0.sets.removeAll { $0.id == set.id } }
+                        let remaining = journal.days[key]?.first { $0.id == exercise.id }?.sets ?? []
+                        if !remaining.contains(where: { $0.id == set.id }) {
+                            if focusedField == weight || focusedField == reps { focusedField = nil }
+                            if pendingFocus == weight || pendingFocus == reps { pendingFocus = nil }
+                        }
+                    } label: {
+                        Image(systemName: "minus.circle").frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Удалить подход \(number)")
+                }
+            }
+        }
+    }
+
+    private func firstField(in exercise: Exercise, for set: LiftSet) -> Field {
+        exercise.bodyweight == true
+            ? .reps(exercise: exercise.id, set: set.id)
+            : .weight(exercise: exercise.id, set: set.id)
+    }
+
+    private var nextField: Field? {
+        guard let focusedField,
+              let exercise = exercises.first(where: { $0.id == focusedField.exerciseID }) else { return nil }
+        switch focusedField {
+        case .name:
+            return nil
+        case .weight(let id, let set):
+            return exercise.sets.contains(where: { $0.id == set }) ? .reps(exercise: id, set: set) : nil
+        case .reps(_, let set):
+            guard let index = exercise.sets.firstIndex(where: { $0.id == set }),
+                  exercise.sets.indices.contains(index + 1) else { return nil }
+            return firstField(in: exercise, for: exercise.sets[index + 1])
+        }
+    }
+
+    private func advanceFocus() {
+        if let nextField { focusedField = nextField }
+        else { finishEditing() }
+    }
+
+    private func numberField(_ value: Binding<String>, field: Field, label: String, decimal: Bool) -> some View {
         TextField("—", text: value)
             .keyboardType(decimal ? .decimalPad : .numberPad)
-            .focused($editing)
+            .focused($focusedField, equals: field)
+            .submitLabel(focusedField == field && nextField != nil ? .next : .done)
+            .onSubmit(advanceFocus)
             .font(.body.monospacedDigit())
             .padding(.horizontal, 8)
             .frame(minHeight: 44)
             .background(background, in: RoundedRectangle(cornerRadius: 8))
             .accessibilityLabel(label)
+            .id(field)
+            .task(id: pendingFocus == field) {
+                guard !Task.isCancelled, pendingFocus == field else { return }
+                focusedField = field
+                pendingFocus = nil
+            }
     }
 
     private func load() {
@@ -577,32 +826,43 @@ struct JournalView: View {
         _ = save(updated)
     }
 
-    @discardableResult private func save(_ updated: JournalData) -> Bool {
+    private static let duplicateMessage = "Это упражнение уже есть в тренировке за этот день."
+
+    @discardableResult private func save(_ updated: JournalData, reportError: Bool = true) -> Bool {
         guard storageReady else { return false }
+        guard !updated.introducesDuplicates(comparedTo: journal) else {
+            if reportError { storageError = Self.duplicateMessage }
+            return false
+        }
         do {
             try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(updated).write(to: storageURL, options: .atomic)
             journal = updated
             return true
         } catch {
-            storageError = "Не удалось сохранить изменение. Попробуй ещё раз."
+            if reportError { storageError = "Не удалось сохранить изменение. Попробуй ещё раз." }
             return false
         }
     }
 }
 
+private struct MuscleIcon: View {
+    let symbol: String
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.body.weight(.medium))
+            .frame(width: 26)
+            .accessibilityHidden(true)
+    }
+}
+
 struct ExerciseEntry: View {
     @Binding var name: String
-    let add: (String, Bool) -> Void
-    @State private var muscle = "Грудь"
+    let add: (String, Bool) -> String?
+    @State private var muscle = MuscleGroup.chest
     @State private var bodyweight = false
-    private let suggestions = [
-        ("Жим штанги лёжа", "Грудь", false),
-        ("Подтягивания", "Спина", true),
-        ("Приседания со штангой", "Ноги", false),
-        ("Жим гантелей стоя", "Плечи", false),
-        ("Скручивания", "Кор", true)
-    ]
+    @State private var error: String?
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
 
@@ -612,29 +872,48 @@ struct ExerciseEntry: View {
                 TextField("Например, присед", text: $name)
                     .focused($focused)
                     .submitLabel(.done)
-                    .onSubmit { add(muscle, bodyweight) }
+                    .onSubmit { error = add(muscle.rawValue, bodyweight) }
                 Picker("Группа мышц", selection: $muscle) {
-                    ForEach(["Грудь", "Спина", "Ноги", "Плечи", "Руки", "Кор", "Другое"], id: \.self) { Text($0) }
+                    ForEach(MuscleGroup.allCases, id: \.self) { group in
+                        Label(group.rawValue, systemImage: group.icon).tag(group)
+                    }
                 }
+                .pickerStyle(.menu)
                 Toggle("С собственным весом", isOn: $bodyweight)
-                Section("Популярные упражнения") {
+                Section("Стандартные упражнения") {
+                    let suggestions = muscle.suggestions
                     ForEach(suggestions.indices, id: \.self) { index in
                         let suggestion = suggestions[index]
-                        Button(suggestion.0) {
-                            name = suggestion.0
-                            add(suggestion.1, suggestion.2)
+                        Button {
+                            name = suggestion.name
+                            bodyweight = suggestion.bodyweight
+                            error = add(muscle.rawValue, bodyweight)
+                        } label: {
+                            Label {
+                                Text(suggestion.name)
+                            } icon: {
+                                MuscleIcon(symbol: muscle.icon)
+                            }
                         }
                     }
                 }
             }
             .navigationTitle("Упражнение")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Упражнение", isPresented: Binding(
+                get: { error != nil },
+                set: { if !$0 { error = nil } }
+            )) {
+                Button("OK") { error = nil }
+            } message: {
+                Text(error ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Отмена") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Добавить") { add(muscle, bodyweight) }
+                    Button("Добавить") { error = add(muscle.rawValue, bodyweight) }
                         .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
