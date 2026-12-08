@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>archiveVersion</key>
-	<integer>1</integer>
+	<string>1</string>
 	<key>classes</key>
 	<dict/>
 	<key>objectVersion</key>
-	<integer>56</integer>
+	<string>56</string>
 	<key>objects</key>
 	<dict>
 		<key>000000000000000000000001</key>
@@ -136,7 +136,7 @@
 		<key>000000000000000000000009</key>
 		<dict>
 			<key>buildActionMask</key>
-			<integer>2147483647</integer>
+			<string>2147483647</string>
 			<key>files</key>
 			<array>
 				<string>000000000000000000000011</string>
@@ -144,29 +144,29 @@
 			<key>isa</key>
 			<string>PBXSourcesBuildPhase</string>
 			<key>runOnlyForDeploymentPostprocessing</key>
-			<integer>0</integer>
+			<string>0</string>
 		</dict>
 		<key>00000000000000000000000A</key>
 		<dict>
 			<key>buildActionMask</key>
-			<integer>2147483647</integer>
+			<string>2147483647</string>
 			<key>files</key>
 			<array/>
 			<key>isa</key>
 			<string>PBXFrameworksBuildPhase</string>
 			<key>runOnlyForDeploymentPostprocessing</key>
-			<integer>0</integer>
+			<string>0</string>
 		</dict>
 		<key>00000000000000000000000B</key>
 		<dict>
 			<key>buildActionMask</key>
-			<integer>2147483647</integer>
+			<string>2147483647</string>
 			<key>files</key>
 			<array/>
 			<key>isa</key>
 			<string>PBXResourcesBuildPhase</string>
 			<key>runOnlyForDeploymentPostprocessing</key>
-			<integer>0</integer>
+			<string>0</string>
 		</dict>
 		<key>00000000000000000000000C</key>
 		<dict>
