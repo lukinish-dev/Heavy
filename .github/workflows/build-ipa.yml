@@ -15,9 +15,14 @@ jobs:
       - name: Test journal model
         run: bash Tests/run-journal-checks.sh
       - name: Build for iPhone
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
         run: |
           set -euo pipefail
           xcodebuild -version
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK: $sdk_version"
+          test "${sdk_version%%.*}" -ge 26
           xcodebuild -project Podhod.xcodeproj -target Podhod \
             -configuration Release -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$PWD/build" build

@@ -188,21 +188,7 @@ struct JournalView: View {
                     }.padding().background(panel)
                 }
                 if focusedField == nil {
-                    Button {
-                        name = ""
-                        sheet = .exercise
-                    } label: {
-                        Label("Упражнение", systemImage: "plus")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, minHeight: 52)
-                            .foregroundStyle(.black)
-                            .background(accent, in: RoundedRectangle(cornerRadius: 16))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!storageReady)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
-                    .background(background)
+                    addExerciseButton
                 }
             }
             .toolbar {
@@ -260,6 +246,36 @@ struct JournalView: View {
         } message: {
             Text(storageError ?? "")
         }
+    }
+
+    private var addExerciseButton: some View {
+        let label = Label("Упражнение", systemImage: "plus")
+            .font(.headline)
+            .frame(maxWidth: .infinity, minHeight: 52)
+        let openExerciseForm = {
+            name = ""
+            sheet = .exercise
+        }
+
+        return Group {
+            if #available(iOS 26.0, *) {
+                Button(action: openExerciseForm) {
+                    label.foregroundStyle(accent)
+                }
+                .buttonStyle(.glass)
+            } else {
+                Button(action: openExerciseForm) {
+                    label
+                        .foregroundStyle(.black)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .disabled(!storageReady)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .background(background)
     }
 
     private var workoutScroll: some View {
