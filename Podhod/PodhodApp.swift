@@ -150,6 +150,7 @@ struct JournalView: View {
     @State private var pendingFocus: Field?
     @State private var nameDrafts: [Field: String] = [:]
     @State private var templateError: String?
+    @State private var addExerciseButtonHeight: CGFloat = 0
     @FocusState private var focusedField: Field?
 
     private let accent = Color(red: 0.78, green: 0.92, blue: 0.53)
@@ -173,13 +174,29 @@ struct JournalView: View {
         URL.applicationSupportDirectory.appending(path: "workouts.json")
     }
 
+    private var usesFloatingAddExerciseButton: Bool {
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+
+    private var showsAddExerciseButton: Bool { focusedField == nil }
+
     var body: some View {
         NavigationStack {
             workoutScroll
             .scrollDismissesKeyboard(.interactively)
             .background(background)
             .navigationTitle("Подход")
-            .safeAreaInset(edge: .bottom) {
+            .overlay(alignment: .bottom) {
+                if usesFloatingAddExerciseButton, showsAddExerciseButton {
+                    addExerciseButton
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                            addExerciseButtonHeight = $0
+                        }
+                }
+            }
+            .safeAreaInset(edge: .bottom,
+                           spacing: usesFloatingAddExerciseButton && undo == nil ? 0 : nil) {
                 if let undo {
                     HStack {
                         Text("Тренировка удалена")
@@ -187,8 +204,9 @@ struct JournalView: View {
                         Button("Отменить") { restore(undo) }
                     }.padding().background(panel)
                 }
-                if focusedField == nil {
+                if !usesFloatingAddExerciseButton, showsAddExerciseButton {
                     addExerciseButton
+                        .background(background)
                 }
             }
             .toolbar {
@@ -275,7 +293,6 @@ struct JournalView: View {
         .disabled(!storageReady)
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
-        .background(background)
     }
 
     private var workoutScroll: some View {
@@ -317,6 +334,7 @@ struct JournalView: View {
                     .id(key)
                 }
                 .padding(20)
+                .padding(.bottom, usesFloatingAddExerciseButton && showsAddExerciseButton ? addExerciseButtonHeight : 0)
             }
             .onChange(of: focusedField) {
                 scrollToFocusedField(using: proxy)
