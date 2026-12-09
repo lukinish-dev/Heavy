@@ -366,7 +366,7 @@ struct JournalView: View {
         }
     }
 
-    private enum WorkoutScrollTarget { case top }
+    private enum WorkoutScrollTarget: Hashable { case top }
 
     private func scrollToFocusedField(using proxy: ScrollViewProxy) {
         guard let focusedField else { return }
@@ -446,17 +446,19 @@ struct JournalView: View {
 
     @available(iOS 26.0, *)
     private var pinnedDateBar: some View {
-        HStack(spacing: 0) {
+        let dateFormat = Date.FormatStyle.dateTime.day().month(.wide)
+            .locale(Locale(identifier: "ru_RU"))
+        return HStack(spacing: 0) {
             dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
             Button(action: openCalendar) {
-                Text(date.formatted(.dateTime.day().month(.wide)))
+                Text(date.formatted(dateFormat))
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 12)
                     .frame(minWidth: 80, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(date.formatted(.dateTime.day().month(.wide).year()))
+            .accessibilityLabel(date.formatted(dateFormat.year()))
             .accessibilityHint("Открывает календарь")
             dayArrow(1, icon: "chevron.right", label: "Следующий день")
         }
