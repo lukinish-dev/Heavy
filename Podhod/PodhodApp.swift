@@ -262,8 +262,8 @@ struct JournalView: View {
     @State private var nameDrafts: [Field: String] = [:]
     @State private var templateError: String?
     @State private var addExerciseButtonHeight: CGFloat = 0
-    @State private var pinnedDateHeight: CGFloat = 52
-    @State private var visibleWorkoutTitleHeight: CGFloat = 66
+    @State private var pinnedControlsHeight: CGFloat = 48
+    @State private var workoutHeaderOffset: CGFloat = 58
     @State private var workoutViewportHeight: CGFloat = 0
     @FocusState private var focusedField: Field?
 
@@ -300,17 +300,14 @@ struct JournalView: View {
             workoutScroll
             .scrollDismissesKeyboard(.interactively)
             .background(background)
-            .navigationTitle(usesFloatingWorkoutControls ? "" : "Подход")
-            .navigationBarTitleDisplayMode(usesFloatingWorkoutControls ? .inline : .automatic)
+            .toolbar(.hidden, for: .navigationBar)
             .overlay(alignment: .top) {
-                if #available(iOS 26.0, *) {
-                    pinnedDateBar
-                        .padding(.top, 8)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                            pinnedDateHeight = $0
-                        }
-                        .offset(y: visibleWorkoutTitleHeight)
-                }
+                pinnedWorkoutControls
+                    .padding(.top, 4)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                        pinnedControlsHeight = $0
+                    }
+                    .offset(y: workoutHeaderOffset)
             }
             .overlay(alignment: .bottom) {
                 if usesFloatingWorkoutControls, showsAddExerciseButton {
@@ -335,11 +332,6 @@ struct JournalView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { sheet = .settings } label: { Image(systemName: "gearshape") }
-                        .accessibilityLabel("Настройки")
-                        .disabled(!storageReady)
-                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button(nextField == nil ? "Готово" : "Далее", action: advanceFocus)
@@ -423,74 +415,68 @@ struct JournalView: View {
     private var workoutScroll: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    if usesFloatingWorkoutControls {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Подход")
-                                .font(.largeTitle.bold())
-                                .accessibilityAddTraits(.isHeader)
-                                .padding(.bottom, 4)
-                                .onGeometryChange(for: CGFloat.self) {
-                                    max(0, $0.frame(in: .named(WorkoutScrollTarget.viewport)).maxY)
-                                } action: {
-                                    visibleWorkoutTitleHeight = $0
-                                }
-                            Color.clear.frame(height: pinnedDateHeight)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    VStack(spacing: 6) {
-                        if !usesFloatingWorkoutControls { dateBar }
-                        HStack {
-                            Text("Тренировка")
-                                .font(.title3.weight(.semibold))
-                                .accessibilityAddTraits(.isHeader)
-                            Spacer()
-                            dayMenu
-                        }
-                    }
-                    if exercises.isEmpty, previousDay != nil {
-                        Button {
-                            if let previousDay, let previous = journal.days[previousDay] {
-                                update(previous.map(\.templateCopy), for: dayKey)
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        workoutBrandRow
+                            .padding(.bottom, 10)
+                            .onGeometryChange(for: CGFloat.self) {
+                                max(0, $0.frame(in: .named(WorkoutScrollTarget.viewport)).maxY)
+                            } action: {
+                                workoutHeaderOffset = $0
                             }
-                        } label: {
-                            Label("Повторить прошлую тренировку", systemImage: "doc.on.doc")
-                                .font(.subheadline)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.vertical, 12)
-                        .disabled(!storageReady)
+                        Color.clear.frame(height: pinnedControlsHeight)
+                            .accessibilityHidden(true)
                     }
-                    if let note = journal.notes[dayKey], !note.isEmpty {
-                        Button { sheet = .note } label: {
-                            Label(note, systemImage: "note.text")
-                        }.buttonStyle(.plain)
-                    }
-                    let key = dayKey
-                    ForEach(journal.days[key] ?? []) { exercise in
-                        exerciseCard(exercise, on: key)
-                    }
-                    .id(key)
+                    workoutEntries
                 }
-                .padding(20)
+                .padding(.horizontal, 20)
+                .padding(.top, 4)
+                .padding(.bottom, 20)
                 .padding(.bottom, usesFloatingWorkoutControls && showsAddExerciseButton ? addExerciseButtonHeight : 0)
                 .id(WorkoutScrollTarget.top)
             }
             .coordinateSpace(name: WorkoutScrollTarget.viewport)
             .onChange(of: dayKey) {
-                if usesFloatingWorkoutControls { proxy.scrollTo(WorkoutScrollTarget.top, anchor: .top) }
+                proxy.scrollTo(WorkoutScrollTarget.top, anchor: .top)
             }
             .onChange(of: focusedField) {
                 scrollToFocusedField(using: proxy)
             }
-            .onChange(of: pinnedDateHeight) {
+            .onChange(of: pinnedControlsHeight) {
                 scrollToFocusedField(using: proxy)
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                if usesFloatingWorkoutControls { workoutViewportHeight = height }
+                workoutViewportHeight = height
                 scrollToFocusedField(using: proxy)
             }
+        }
+    }
+
+    private var workoutEntries: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            if exercises.isEmpty, previousDay != nil {
+                Button {
+                    if let previousDay, let previous = journal.days[previousDay] {
+                        update(previous.map(\.templateCopy), for: dayKey)
+                    }
+                } label: {
+                    Label("Повторить прошлую тренировку", systemImage: "doc.on.doc")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, 12)
+                .disabled(!storageReady)
+            }
+            if let note = journal.notes[dayKey], !note.isEmpty {
+                Button { sheet = .note } label: {
+                    Label(note, systemImage: "note.text")
+                }.buttonStyle(.plain)
+            }
+            let key = dayKey
+            ForEach(journal.days[key] ?? []) { exercise in
+                exerciseCard(exercise, on: key)
+            }
+            .id(key)
         }
     }
 
@@ -499,9 +485,9 @@ struct JournalView: View {
     private func scrollToFocusedField(using proxy: ScrollViewProxy) {
         guard let focusedField else { return }
         let anchor: UnitPoint?
-        if usesFloatingWorkoutControls, workoutViewportHeight > pinnedDateHeight {
-            // Center the field in the part of the scroll view below the date capsule.
-            anchor = UnitPoint(x: 0.5, y: 0.5 + pinnedDateHeight / (2 * workoutViewportHeight))
+        if workoutViewportHeight > pinnedControlsHeight {
+            // Center the field in the part of the scroll view below the pinned controls.
+            anchor = UnitPoint(x: 0.5, y: 0.5 + pinnedControlsHeight / (2 * workoutViewportHeight))
         } else {
             anchor = nil
         }
@@ -556,27 +542,39 @@ struct JournalView: View {
         }
     }
 
-    private var dateBar: some View {
+    private var workoutBrandRow: some View {
         HStack {
-            dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
+            Image("PodhodWordmark")
+                .renderingMode(.original)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 184, maxHeight: 36, alignment: .leading)
+                .accessibilityLabel("Подход")
+                .accessibilityAddTraits(.isHeader)
             Spacer()
-            Button(action: openCalendar) {
-                Text(date.formatted(.dateTime.day().month(.wide).year()))
-                    .font(.subheadline.weight(.semibold))
+            Button { sheet = .settings } label: {
+                workoutControlIcon("gearshape")
             }
             .buttonStyle(.plain)
-            Spacer()
-            dayArrow(1, icon: "chevron.right", label: "Следующий день")
+            .accessibilityLabel("Настройки")
+            .disabled(!storageReady)
         }
-        .padding(.horizontal, 4)
-        .background(panel, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    @available(iOS 26.0, *)
+    private var pinnedWorkoutControls: some View {
+        HStack(spacing: 12) {
+            pinnedDateBar
+            Spacer(minLength: 0)
+            dayMenu
+        }
+        .padding(.horizontal, 20)
+    }
+
+    @ViewBuilder
     private var pinnedDateBar: some View {
         let dateFormat = Date.FormatStyle.dateTime.day().month(.wide)
             .locale(Locale(identifier: "ru_RU"))
-        return HStack(spacing: 0) {
+        let controls = HStack(spacing: 0) {
             dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
             Button(action: openCalendar) {
                 Text(date.formatted(dateFormat))
@@ -591,8 +589,26 @@ struct JournalView: View {
             dayArrow(1, icon: "chevron.right", label: "Следующий день")
         }
         .padding(.horizontal, 4)
-        .glassEffect(.regular, in: Capsule())
-        .padding(.horizontal, 20)
+
+        if #available(iOS 26.0, *) {
+            controls.glassEffect(.regular, in: Capsule())
+        } else {
+            controls.background(panel, in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    private func workoutControlIcon(_ symbol: String) -> some View {
+        let label = Image(systemName: symbol)
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+        if #available(iOS 26.0, *) {
+            label.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            label.background(panel, in: Circle())
+        }
     }
 
     private func openCalendar() {
@@ -624,12 +640,10 @@ struct JournalView: View {
             }
             .disabled(exercises.isEmpty && journal.notes[dayKey] == nil)
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            workoutControlIcon("ellipsis")
         }
-        .accessibilityLabel("Действия с тренировкой")
+        .buttonStyle(.plain)
+        .accessibilityLabel("Меню тренировки")
         .disabled(!storageReady)
     }
 
