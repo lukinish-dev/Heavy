@@ -19,15 +19,69 @@ enum MuscleGroup: String, CaseIterable {
         }
     }
 
+    var assetName: String {
+        switch self {
+        case .chest: "muscle-chest"
+        case .back: "muscle-back"
+        case .legs: "muscle-legs"
+        case .shoulders: "muscle-shoulders"
+        case .arms: "muscle-arms"
+        case .core: "muscle-core"
+        case .other: "muscle-other"
+        }
+    }
+
     var suggestions: [(name: String, bodyweight: Bool)] {
         switch self {
-        case .chest: [("Жим штанги лёжа", false), ("Отжимания", true), ("Жим гантелей под наклоном", false), ("Сведение рук в кроссовере", false), ("Пуловер с гантелью", false)]
-        case .back: [("Подтягивания", true), ("Тяга штанги в наклоне", false), ("Тяга верхнего блока", false), ("Тяга гантели к поясу", false), ("Гиперэкстензия", true)]
-        case .legs: [("Приседания со штангой", false), ("Выпады", true), ("Жим ногами", false), ("Румынская тяга", false), ("Подъём на носки", true)]
-        case .shoulders: [("Жим гантелей стоя", false), ("Разведения гантелей в стороны", false), ("Подъём гантелей перед собой", false), ("Обратные разведения", false), ("Тяга к подбородку", false)]
-        case .arms: [("Подъём штанги на бицепс", false), ("Молотки", false), ("Французский жим", false), ("Разгибание рук на блоке", false), ("Отжимания на брусьях", true)]
-        case .core: [("Скручивания", true), ("Планка", true), ("Подъём ног в висе", true), ("Русские повороты", true), ("Жук", true)]
-        case .other: [("Фермерская прогулка", false), ("Махи гирей", false), ("Бёрпи", true), ("Прыжки на тумбу", true), ("Прыжки на скакалке", true)]
+        case .chest: [
+            ("Жим штанги лёжа", false),
+            ("Жим гантелей на наклонной скамье", false),
+            ("Отжимания от пола", true),
+            ("Сведение рук в кроссовере", false),
+            ("Жим в тренажёре на грудь", false)
+        ]
+        case .back: [
+            ("Подтягивания", true),
+            ("Тяга верхнего блока", false),
+            ("Тяга горизонтального блока", false),
+            ("Тяга штанги в наклоне", false),
+            ("Тяга гантели одной рукой", false)
+        ]
+        case .legs: [
+            ("Присед со штангой", false),
+            ("Жим ногами", false),
+            ("Румынская тяга", false),
+            ("Болгарские выпады", true),
+            ("Подъём на носки стоя", true)
+        ]
+        case .shoulders: [
+            ("Жим гантелей сидя", false),
+            ("Жим штанги стоя", false),
+            ("Подъём гантелей в стороны", false),
+            ("Разведение гантелей в наклоне", false),
+            ("Обратные разведения в тренажёре", false)
+        ]
+        case .arms: [
+            ("Сгибание рук со штангой", false),
+            ("Сгибание рук с гантелями «молот»", false),
+            ("Сгибание рук на скамье Скотта", false),
+            ("Разгибание рук на верхнем блоке", false),
+            ("Французский жим лёжа", false)
+        ]
+        case .core: [
+            ("Скручивания лёжа", true),
+            ("Обратные скручивания", true),
+            ("Подъём коленей в висе", true),
+            ("Скручивания на верхнем блоке", false),
+            ("Ролик для пресса", true)
+        ]
+        case .other: [
+            ("Бёрпи", true),
+            ("Махи гирей", false),
+            ("Присед с жимом гантелей вверх", false),
+            ("Взятие штанги на грудь", false),
+            ("Рывок гири одной рукой", false)
+        ]
         }
     }
 }
@@ -392,7 +446,7 @@ struct JournalView: View {
                 }
                 .presentationDetents([.medium, .large])
         case .exercise:
-            ExerciseEntry(name: $name) { muscle, bodyweight in
+            ExerciseEntry(name: $name, accent: accent) { muscle, bodyweight in
                 let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { return nil }
                 let candidate = Exercise(name: title, bodyweight: bodyweight, muscle: muscle)
@@ -953,12 +1007,17 @@ private struct MuscleIcon: View {
 
 struct ExerciseEntry: View {
     @Binding var name: String
+    let accent: Color
     let add: (String, Bool) -> String?
     @State private var muscle = MuscleGroup.chest
     @State private var bodyweight = false
     @State private var error: String?
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
+
+    private var canAdd: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -967,12 +1026,7 @@ struct ExerciseEntry: View {
                     .focused($focused)
                     .submitLabel(.done)
                     .onSubmit { error = add(muscle.rawValue, bodyweight) }
-                Picker("Группа мышц", selection: $muscle) {
-                    ForEach(MuscleGroup.allCases, id: \.self) { group in
-                        Label(group.rawValue, systemImage: group.icon).tag(group)
-                    }
-                }
-                .pickerStyle(.menu)
+                muscleGroupMenu
                 Toggle("С собственным весом", isOn: $bodyweight)
                 Section("Стандартные упражнения") {
                     let suggestions = muscle.suggestions
@@ -986,9 +1040,13 @@ struct ExerciseEntry: View {
                             Label {
                                 Text(suggestion.name)
                             } icon: {
-                                MuscleIcon(symbol: muscle.icon)
+                                groupIcon(muscle)
                             }
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -1005,12 +1063,48 @@ struct ExerciseEntry: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Отмена") { dismiss() }
+                        .foregroundStyle(accent)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Добавить") { error = add(muscle.rawValue, bodyweight) }
-                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .foregroundStyle(canAdd ? accent : Color.secondary)
+                        .disabled(!canAdd)
                 }
             }
         }
+        .tint(accent)
+    }
+
+    private var muscleGroupMenu: some View {
+        Menu {
+            Picker("Группа мышц", selection: $muscle) {
+                ForEach(MuscleGroup.allCases, id: \.self) { group in
+                    Text(group.rawValue).tag(group)
+                }
+            }
+        } label: {
+            HStack {
+                Text("Группа мышц")
+                Spacer()
+                groupIcon(muscle)
+                Text(muscle.rawValue)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Группа мышц")
+        .accessibilityValue(muscle.rawValue)
+    }
+
+    private func groupIcon(_ group: MuscleGroup) -> some View {
+        Image(group.assetName)
+            .renderingMode(.original)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 32, height: 32)
+            .accessibilityHidden(true)
     }
 }
