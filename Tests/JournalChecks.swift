@@ -51,4 +51,47 @@ precondition(noGroup.muscleGroup.assetName == "muscle-other" && noGroup.muscle =
 precondition(unknownGroup.muscleGroup.assetName == "muscle-other" && unknownGroup.muscle == "Неизвестная группа")
 let names = groups.flatMap { $0.suggestions.map { Exercise(name: $0.name).nameKey } }
 precondition(Set(names).count == 35)
+
+let eighty = LiftSet(weight: "80", reps: "10")
+let ninety = LiftSet(weight: "90", reps: "6")
+let ninetyFive = LiftSet(weight: "95", reps: "6")
+precondition(ExerciseHistory.estimate(eighty)?.rounded() == 107)
+precondition(ExerciseHistory.estimate(ninety)?.rounded() == 108)
+precondition(ExerciseHistory.estimate(ninetyFive)?.rounded() == 114)
+let oneRep = LiftSet(weight: "100,25", reps: "1")
+precondition(ExerciseHistory.estimate(oneRep) == 100.25)
+let highReps = LiftSet(weight: "150", reps: "11")
+let invalidSets = [
+    LiftSet(weight: "0", reps: "6"), LiftSet(weight: "-5", reps: "6"),
+    LiftSet(weight: "NaN", reps: "6"), LiftSet(weight: "∞", reps: "6"),
+    LiftSet(weight: "80", reps: "0"), LiftSet(weight: "", reps: "6"), highReps
+]
+precondition(invalidSets.allSatisfy { ExerciseHistory.estimate($0) == nil })
+
+let weighted = Exercise(name: "  Жим ", sets: [eighty, ninety, ninetyFive, highReps], bodyweight: false)
+let unloaded = Exercise(name: "жим", sets: [LiftSet(reps: "12"), LiftSet(reps: "18")], bodyweight: true)
+let trainingDay = "2026-12-09"
+let sameDay = JournalData(days: [trainingDay: [weighted, unloaded]])
+let weightedHistory = ExerciseHistory(exercise: weighted, journal: sameDay)
+precondition(weightedHistory.points.count == 1)
+precondition(weightedHistory.latest?.value.rounded() == 114)
+precondition(weightedHistory.latest?.source.id == ninetyFive.id)
+precondition(weightedHistory.days.first?.sets.map(\.id) == weighted.sets.map(\.id))
+let unloadedHistory = ExerciseHistory(exercise: unloaded, journal: sameDay)
+precondition(unloadedHistory.points.count == 1 && unloadedHistory.record?.value == 18)
+precondition(unloadedHistory.days.first?.sets.map(\.id) == unloaded.sets.map(\.id))
+
+let lower = LiftSet(weight: "100,2", reps: "1")
+let higher = LiftSet(weight: "100,4", reps: "1")
+let newer = Exercise(name: "жим", sets: [lower, higher])
+let noEstimate = Exercise(name: "жим", sets: [highReps])
+let history = ExerciseHistory(exercise: weighted, journal: JournalData(days: [
+    trainingDay: [weighted], "2026-12-11": [newer], "2026-12-12": [noEstimate]
+]))
+precondition(history.points.count == 2 && history.days.count == 3)
+precondition(history.latest?.source.id == higher.id && history.record?.source.id == ninetyFive.id)
+precondition(history.points[0].date < history.points[1].date)
+let onlyLog = ExerciseHistory(exercise: weighted, journal: JournalData(days: [trainingDay: [noEstimate]]))
+precondition(onlyLog.points.isEmpty && onlyLog.days.first?.sets.first?.id == highReps.id)
+
 print("Journal checks passed")

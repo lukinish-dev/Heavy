@@ -134,6 +134,72 @@ struct JournalData: Codable {
     }
 }
 
+struct ExerciseHistory {
+    struct Day: Identifiable {
+        var id: Date { date }
+        let date: Date
+        let sets: [LiftSet]
+    }
+
+    struct Point: Identifiable {
+        var id: Date { date }
+        let date: Date
+        let value: Double
+        let source: LiftSet
+    }
+
+    let bodyweight: Bool
+    let days: [Day]
+    let points: [Point]
+
+    var latest: Point? { points.last }
+    var record: Point? { points.max { $0.value < $1.value } }
+
+    init(exercise: Exercise, journal: JournalData) {
+        let bodyweight = exercise.bodyweight == true
+        self.bodyweight = bodyweight
+        let nameKey = exercise.nameKey
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        days = journal.days.keys.sorted().compactMap { key in
+            let sets = journal.days[key, default: []].filter {
+                $0.nameKey == nameKey && ($0.bodyweight == true) == bodyweight
+            }.flatMap(\.sets).filter {
+                !$0.reps.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                (!bodyweight && !$0.weight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            guard !sets.isEmpty, let date = formatter.date(from: key) else { return nil }
+            return Day(date: date, sets: sets)
+        }
+
+        points = days.compactMap { day in
+            day.sets.compactMap { set -> Point? in
+                let value = bodyweight ? Self.positiveReps(set).map(Double.init) : Self.estimate(set)
+                guard let value else { return nil }
+                return Point(date: day.date, value: value, source: set)
+            }.max { $0.value < $1.value }
+        }
+    }
+
+    private static func positiveReps(_ set: LiftSet) -> Int? {
+        guard let reps = Int(set.reps.trimmingCharacters(in: .whitespacesAndNewlines)),
+              reps > 0 else { return nil }
+        return reps
+    }
+
+    static func estimate(_ set: LiftSet) -> Double? {
+        let text = set.weight.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let weight = Double(text), weight.isFinite, weight > 0,
+              let reps = positiveReps(set), reps <= 10 else { return nil }
+        let estimate = reps == 1 ? weight : weight * (1 + Double(reps) / 30)
+        return estimate.isFinite ? estimate : nil
+    }
+}
+
 struct JournalFile: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
     var data: Data
@@ -195,6 +261,7 @@ struct JournalView: View {
     @State private var templateError: String?
     @State private var addExerciseButtonHeight: CGFloat = 0
     @State private var pinnedDateHeight: CGFloat = 52
+    @State private var visibleWorkoutTitleHeight: CGFloat = 66
     @State private var workoutViewportHeight: CGFloat = 0
     @FocusState private var focusedField: Field?
 
@@ -231,7 +298,7 @@ struct JournalView: View {
             workoutScroll
             .scrollDismissesKeyboard(.interactively)
             .background(background)
-            .navigationTitle("Подход")
+            .navigationTitle(usesFloatingWorkoutControls ? "" : "Подход")
             .navigationBarTitleDisplayMode(usesFloatingWorkoutControls ? .inline : .automatic)
             .overlay(alignment: .top) {
                 if #available(iOS 26.0, *) {
@@ -240,6 +307,7 @@ struct JournalView: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                             pinnedDateHeight = $0
                         }
+                        .offset(y: visibleWorkoutTitleHeight)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -354,6 +422,21 @@ struct JournalView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    if usesFloatingWorkoutControls {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Подход")
+                                .font(.largeTitle.bold())
+                                .accessibilityAddTraits(.isHeader)
+                                .padding(.bottom, 4)
+                                .onGeometryChange(for: CGFloat.self) {
+                                    max(0, $0.frame(in: .named(WorkoutScrollTarget.viewport)).maxY)
+                                } action: {
+                                    visibleWorkoutTitleHeight = $0
+                                }
+                            Color.clear.frame(height: pinnedDateHeight)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     VStack(spacing: 6) {
                         if !usesFloatingWorkoutControls { dateBar }
                         HStack {
@@ -389,10 +472,10 @@ struct JournalView: View {
                     .id(key)
                 }
                 .padding(20)
-                .padding(.top, usesFloatingWorkoutControls ? pinnedDateHeight : 0)
                 .padding(.bottom, usesFloatingWorkoutControls && showsAddExerciseButton ? addExerciseButtonHeight : 0)
                 .id(WorkoutScrollTarget.top)
             }
+            .coordinateSpace(name: WorkoutScrollTarget.viewport)
             .onChange(of: dayKey) {
                 if usesFloatingWorkoutControls { proxy.scrollTo(WorkoutScrollTarget.top, anchor: .top) }
             }
@@ -409,7 +492,7 @@ struct JournalView: View {
         }
     }
 
-    private enum WorkoutScrollTarget: Hashable { case top }
+    private enum WorkoutScrollTarget: Hashable { case top, viewport }
 
     private func scrollToFocusedField(using proxy: ScrollViewProxy) {
         guard let focusedField else { return }
@@ -679,43 +762,9 @@ struct JournalView: View {
         if save(updated) { undoTimer?.cancel(); undo = nil }
     }
 
-    private struct HistoryPoint: Identifiable {
-        var id: String { day }
-        var day: String
-        var weight: Double?
-        var reps: Int
-    }
-
     private func history(_ exercise: Exercise) -> some View {
-        let points = journal.days.keys.sorted().compactMap { day -> HistoryPoint? in
-            let lifts = journal.days[day, default: []].filter {
-                $0.nameKey == exercise.nameKey &&
-                ($0.bodyweight == true) == (exercise.bodyweight == true)
-            }.flatMap(\.sets).filter { (Int($0.reps) ?? 0) > 0 }
-            guard let reps = lifts.compactMap({ Int($0.reps) }).max() else { return nil }
-            let weight = lifts.compactMap { Double($0.weight.replacingOccurrences(of: ",", with: ".")) }.max()
-            return HistoryPoint(day: day, weight: weight, reps: reps)
-        }
-        return sheetPage(exercise.name) {
-            List {
-                if points.isEmpty { Text("Пока нет записанных подходов") }
-                if let record = points.compactMap(\.weight).max(), exercise.bodyweight != true {
-                    Section("Максимальный вес: \(record.formatted()) кг") {
-                        Chart(points) { point in
-                            if let weight = point.weight {
-                                PointMark(x: .value("Дата", point.day), y: .value("Кг", weight))
-                            }
-                        }.frame(height: 160)
-                    }
-                }
-                if let record = points.map(\.reps).max() {
-                    Section("Максимум повторов: \(record)") {
-                        Chart(points) { point in
-                            PointMark(x: .value("Дата", point.day), y: .value("Повторы", point.reps))
-                        }.frame(height: 160)
-                    }
-                }
-            }
+        sheetPage(exercise.name) {
+            ExerciseHistoryView(history: ExerciseHistory(exercise: exercise, journal: journal), accent: accent)
         }
     }
 
@@ -980,6 +1029,161 @@ struct JournalView: View {
             if reportError { storageError = "Не удалось сохранить изменение. Попробуй ещё раз." }
             return false
         }
+    }
+}
+
+private struct ExerciseHistoryView: View {
+    let history: ExerciseHistory
+    let accent: Color
+    @State private var selectedDate: Date?
+
+    private let locale = Locale(identifier: "ru_RU")
+
+    var body: some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(history.bodyweight ? "Лучший подход" : "Ваш расчётный максимум на 1 повтор")
+                        .font(.subheadline)
+                    if let latest = history.latest {
+                        Text(result(latest))
+                            .font(.largeTitle.bold().monospacedDigit())
+                        Text(details(latest))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(history.bodyweight
+                             ? "Для графика нужен хотя бы один подход с повторами."
+                             : "Для оценки нужен подход с положительным весом и 1–10 повторами.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+
+            if let latest = history.latest, let first = history.points.first {
+                Section {
+                    progressChart(first: first, latest: latest)
+                    if let selectedPoint {
+                        resultRow(selectedPoint)
+                            .accessibilityAddTraits(.updatesFrequently)
+                    }
+                } footer: {
+                    if !history.bodyweight {
+                        Text("Оценка по весу и числу повторов. Каждая точка — лучший результат за тренировочный день")
+                    }
+                }
+            }
+
+            if let record = history.record {
+                Section("Личный рекорд") {
+                    resultRow(record)
+                }
+            }
+
+            Section("Журнал подходов") {
+                if history.days.isEmpty {
+                    Text("Пока нет записанных подходов")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(history.days.reversed()) { day in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(day.date.formatted(.dateTime.day().month(.wide).year().locale(locale)))
+                            .font(.subheadline.weight(.semibold))
+                        ForEach(Array(day.sets.enumerated()), id: \.offset) { index, set in
+                            HStack {
+                                Text("Подход \(index + 1)")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(approach(set))
+                                    .monospacedDigit()
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var selectedPoint: ExerciseHistory.Point? {
+        guard let selectedDate else { return nil }
+        return history.points.min {
+            abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate))
+        }
+    }
+
+    private func progressChart(first: ExerciseHistory.Point, latest: ExerciseHistory.Point) -> some View {
+        let selection = selectedPoint
+        let padding = max(43_200, latest.date.timeIntervalSince(first.date) * 0.04)
+        let domain = first.date.addingTimeInterval(-padding)...latest.date.addingTimeInterval(padding)
+        let unit = history.bodyweight ? "Повторы" : "кг"
+        let axisFormat = Date.FormatStyle.dateTime.day().month(.abbreviated).locale(locale)
+        return Chart(history.points) { point in
+            if history.points.count > 1 {
+                LineMark(x: .value("Дата", point.date), y: .value(unit, point.value))
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+            }
+            PointMark(x: .value("Дата", point.date), y: .value(unit, point.value))
+                .foregroundStyle(accent)
+                .symbolSize(selection?.id == point.id ? 110 : 55)
+                .accessibilityLabel(Text(details(point)))
+                .accessibilityValue(Text(result(point)))
+        }
+        .chartXScale(domain: domain)
+        .chartXAxis {
+            if history.points.count == 1 {
+                AxisMarks(values: [first.date]) {
+                    AxisTick()
+                    AxisValueLabel(format: axisFormat)
+                }
+            } else {
+                AxisMarks(values: .automatic(desiredCount: 4)) {
+                    AxisTick()
+                    AxisValueLabel(format: axisFormat)
+                }
+            }
+        }
+        .chartYAxisLabel(unit)
+        .chartXSelection(value: $selectedDate)
+        .chartGesture { proxy in
+            SpatialTapGesture().onEnded { tap in
+                proxy.selectXValue(at: tap.location.x)
+            }
+        }
+        .frame(height: 180)
+    }
+
+    private func resultRow(_ point: ExerciseHistory.Point) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(result(point))
+                .font(.headline.monospacedDigit())
+            Text(details(point))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func result(_ point: ExerciseHistory.Point) -> String {
+        if history.bodyweight { return approach(point.source) }
+        if Int(point.source.reps.trimmingCharacters(in: .whitespacesAndNewlines)) == 1 {
+            return "\(point.source.weight.trimmingCharacters(in: .whitespacesAndNewlines)) кг"
+        }
+        return "≈\(point.value.formatted(.number.precision(.fractionLength(0)).locale(locale))) кг"
+    }
+
+    private func details(_ point: ExerciseHistory.Point) -> String {
+        let date = point.date.formatted(.dateTime.day().month(.wide).year().locale(locale))
+        return history.bodyweight ? date : "\(date) · \(approach(point.source))"
+    }
+
+    private func approach(_ set: LiftSet) -> String {
+        let reps = set.reps.trimmingCharacters(in: .whitespacesAndNewlines)
+        let weight = set.weight.trimmingCharacters(in: .whitespacesAndNewlines)
+        if history.bodyweight { return "\(reps.isEmpty ? "—" : reps) повт." }
+        return "\(weight.isEmpty ? "—" : weight) кг × \(reps.isEmpty ? "—" : reps)"
     }
 }
 
