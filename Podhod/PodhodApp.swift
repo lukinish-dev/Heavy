@@ -135,6 +135,8 @@ struct JournalData: Codable {
 }
 
 struct ExerciseHistory {
+    static let maxEstimatedReps = 12
+
     struct Day: Identifiable {
         var id: Date { date }
         let date: Date
@@ -194,7 +196,7 @@ struct ExerciseHistory {
         let text = set.weight.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
         guard let weight = Double(text), weight.isFinite, weight > 0,
-              let reps = positiveReps(set), reps <= 10 else { return nil }
+              let reps = positiveReps(set), reps <= maxEstimatedReps else { return nil }
         let estimate = reps == 1 ? weight : weight * (1 + Double(reps) / 30)
         return estimate.isFinite ? estimate : nil
     }
@@ -1036,6 +1038,7 @@ private struct ExerciseHistoryView: View {
     let history: ExerciseHistory
     let accent: Color
     @State private var selectedDate: Date?
+    @State private var isJournalExpanded = false
 
     private let locale = Locale(identifier: "ru_RU")
 
@@ -1054,7 +1057,7 @@ private struct ExerciseHistoryView: View {
                     } else {
                         Text(history.bodyweight
                              ? "Для графика нужен хотя бы один подход с повторами."
-                             : "Для оценки нужен подход с положительным весом и 1–10 повторами.")
+                             : "Для оценки нужен подход с положительным весом и 1–\(ExerciseHistory.maxEstimatedReps) повторами.")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -1070,7 +1073,7 @@ private struct ExerciseHistoryView: View {
                     }
                 } footer: {
                     if !history.bodyweight {
-                        Text("Оценка по весу и числу повторов. Каждая точка — лучший результат за тренировочный день")
+                        Text("Расчётный максимум на 1 повтор учитывает только подходы на 1–\(ExerciseHistory.maxEstimatedReps) повторов. Каждая точка — лучшая оценка за тренировочный день")
                     }
                 }
             }
@@ -1081,24 +1084,26 @@ private struct ExerciseHistoryView: View {
                 }
             }
 
-            Section("Журнал подходов") {
-                if history.days.isEmpty {
-                    Text("Пока нет записанных подходов")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(history.days.reversed()) { day in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(day.date.formatted(.dateTime.day().month(.wide).year().locale(locale)))
-                            .font(.subheadline.weight(.semibold))
-                        ForEach(Array(day.sets.enumerated()), id: \.offset) { index, set in
-                            HStack {
-                                Text("Подход \(index + 1)")
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(approach(set))
-                                    .monospacedDigit()
+            Section {
+                DisclosureGroup("Журнал подходов", isExpanded: $isJournalExpanded) {
+                    if history.days.isEmpty {
+                        Text("Пока нет записанных подходов")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(history.days.reversed()) { day in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(day.date.formatted(.dateTime.day().month(.wide).year().locale(locale)))
+                                .font(.subheadline.weight(.semibold))
+                            ForEach(Array(day.sets.enumerated()), id: \.offset) { index, set in
+                                HStack {
+                                    Text("Подход \(index + 1)")
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(approach(set))
+                                        .monospacedDigit()
+                                }
+                                .accessibilityElement(children: .combine)
                             }
-                            .accessibilityElement(children: .combine)
                         }
                     }
                 }

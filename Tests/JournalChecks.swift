@@ -60,7 +60,7 @@ precondition(ExerciseHistory.estimate(ninety)?.rounded() == 108)
 precondition(ExerciseHistory.estimate(ninetyFive)?.rounded() == 114)
 let oneRep = LiftSet(weight: "100,25", reps: "1")
 precondition(ExerciseHistory.estimate(oneRep) == 100.25)
-let highReps = LiftSet(weight: "150", reps: "11")
+let highReps = LiftSet(weight: "100", reps: "13")
 let invalidSets = [
     LiftSet(weight: "0", reps: "6"), LiftSet(weight: "-5", reps: "6"),
     LiftSet(weight: "NaN", reps: "6"), LiftSet(weight: "∞", reps: "6"),
@@ -93,5 +93,17 @@ precondition(history.latest?.source.id == higher.id && history.record?.source.id
 precondition(history.points[0].date < history.points[1].date)
 let onlyLog = ExerciseHistory(exercise: weighted, journal: JournalData(days: [trainingDay: [noEstimate]]))
 precondition(onlyLog.points.isEmpty && onlyLog.days.first?.sets.first?.id == highReps.id)
+
+let eleven = LiftSet(weight: "100", reps: "11")
+let twelve = LiftSet(weight: "100", reps: "12")
+precondition(ExerciseHistory.estimate(eleven)?.rounded() == 137)
+precondition(ExerciseHistory.estimate(twelve)?.rounded() == 140)
+let limitHistory = ExerciseHistory(exercise: weighted, journal: JournalData(days: [
+    "2026-12-09": [Exercise(name: "жим", sets: [eleven])],
+    "2026-12-10": [Exercise(name: "жим", sets: [twelve, highReps])]
+]))
+precondition(limitHistory.points.map { $0.source.id } == [eleven.id, twelve.id])
+precondition(limitHistory.record?.source.id == twelve.id)
+precondition(limitHistory.days.last?.sets.map(\.id) == [twelve.id, highReps.id])
 
 print("Journal checks passed")
