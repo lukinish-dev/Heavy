@@ -39,7 +39,16 @@ precondition(!cleaned.introducesDuplicates(comparedTo: legacy))
 
 let groups = MuscleGroup.allCases
 precondition(groups.count == 7 && groups.allSatisfy { $0.suggestions.count == 5 })
-precondition(Set(groups.map(\.icon)).count == groups.count)
+precondition(Set(groups.map(\.assetName)).count == groups.count)
+for group in groups {
+    let exercise = Exercise(name: "Записанное упражнение", muscle: group.rawValue)
+    let restored = try JSONDecoder().decode(Exercise.self, from: JSONEncoder().encode(exercise))
+    precondition(restored.muscleGroup.assetName == group.assetName)
+}
+let noGroup = Exercise(name: "Без группы")
+let unknownGroup = Exercise(name: "Старая группа", muscle: "Неизвестная группа")
+precondition(noGroup.muscleGroup.assetName == "muscle-other" && noGroup.muscle == nil)
+precondition(unknownGroup.muscleGroup.assetName == "muscle-other" && unknownGroup.muscle == "Неизвестная группа")
 let names = groups.flatMap { $0.suggestions.map { Exercise(name: $0.name).nameKey } }
 precondition(Set(names).count == 35)
 print("Journal checks passed")

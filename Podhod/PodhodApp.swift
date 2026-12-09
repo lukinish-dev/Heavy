@@ -1,23 +1,12 @@
 import SwiftUI
 import Charts
 import UniformTypeIdentifiers
+import UIKit
 import Foundation
 
 enum MuscleGroup: String, CaseIterable {
     case chest = "Грудь", back = "Спина", legs = "Ноги", shoulders = "Плечи"
     case arms = "Руки", core = "Кор", other = "Другое"
-
-    var icon: String {
-        switch self {
-        case .chest: "figure.strengthtraining.traditional"
-        case .back: "figure.rower"
-        case .legs: "figure.strengthtraining.functional"
-        case .shoulders: "figure.arms.open"
-        case .arms: "dumbbell"
-        case .core: "figure.core.training"
-        case .other: "ellipsis.circle"
-        }
-    }
 
     var assetName: String {
         switch self {
@@ -99,8 +88,8 @@ struct Exercise: Codable, Identifiable {
     var bodyweight: Bool? = nil
     var muscle: String? = nil
 
-    var icon: String {
-        (muscle.flatMap(MuscleGroup.init(rawValue:)) ?? .other).icon
+    var muscleGroup: MuscleGroup {
+        muscle.flatMap(MuscleGroup.init(rawValue:)) ?? .other
     }
 
     var nameKey: String {
@@ -791,7 +780,7 @@ struct JournalView: View {
         let nameField = Field.name(day: key, exercise: exercise.id)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                MuscleIcon(symbol: exercise.icon).foregroundStyle(accent)
+                MuscleGroupIcon(group: exercise.muscleGroup)
                 TextField("Название упражнения", text: Binding(
                     get: { nameDrafts[nameField] ?? journal.days[key]?.first { $0.id == exercise.id }?.name ?? exercise.name },
                     set: { value in
@@ -994,14 +983,42 @@ struct JournalView: View {
     }
 }
 
-private struct MuscleIcon: View {
-    let symbol: String
+private struct MuscleGroupIcon: View {
+    let group: MuscleGroup
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.body.weight(.medium))
-            .frame(width: 26)
+        Image(group.assetName)
+            .renderingMode(.original)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 32, height: 32)
             .accessibilityHidden(true)
+    }
+}
+
+private struct MuscleGroupMenuButton: UIViewRepresentable {
+    @Binding var selection: MuscleGroup
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.showsMenuAsPrimaryAction = true
+        button.isAccessibilityElement = true
+        button.accessibilityLabel = "Группа мышц"
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        button.accessibilityValue = selection.rawValue
+        // Supply original-color images directly to the system menu actions.
+        let actions = MuscleGroup.allCases.map { group in
+            let image = UIImage(named: group.assetName)?
+                .preparingThumbnail(of: CGSize(width: 28, height: 28))?
+                .withRenderingMode(.alwaysOriginal)
+            return UIAction(title: group.rawValue, image: image, state: group == selection ? .on : .off) { _ in
+                selection = group
+            }
+        }
+        button.menu = UIMenu(options: .singleSelection, children: actions)
     }
 }
 
@@ -1037,14 +1054,10 @@ struct ExerciseEntry: View {
                             bodyweight = suggestion.bodyweight
                             error = add(muscle.rawValue, bodyweight)
                         } label: {
-                            Label {
-                                Text(suggestion.name)
-                            } icon: {
-                                groupIcon(muscle)
-                            }
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                            Text(suggestion.name)
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1076,35 +1089,21 @@ struct ExerciseEntry: View {
     }
 
     private var muscleGroupMenu: some View {
-        Menu {
-            Picker("Группа мышц", selection: $muscle) {
-                ForEach(MuscleGroup.allCases, id: \.self) { group in
-                    Text(group.rawValue).tag(group)
-                }
-            }
-        } label: {
-            HStack {
-                Text("Группа мышц")
-                Spacer()
-                groupIcon(muscle)
-                Text(muscle.rawValue)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .foregroundStyle(.primary)
-            .contentShape(Rectangle())
+        HStack {
+            Text("Группа мышц")
+            Spacer()
+            MuscleGroupIcon(group: muscle)
+            Text(muscle.rawValue)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        .accessibilityLabel("Группа мышц")
-        .accessibilityValue(muscle.rawValue)
-    }
-
-    private func groupIcon(_ group: MuscleGroup) -> some View {
-        Image(group.assetName)
-            .renderingMode(.original)
-            .resizable()
-            .scaledToFit()
-            .frame(width: 32, height: 32)
-            .accessibilityHidden(true)
+        .foregroundStyle(.primary)
+        .frame(minHeight: 44)
+        .accessibilityHidden(true)
+        .overlay {
+            MuscleGroupMenuButton(selection: $muscle)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 }
