@@ -151,6 +151,8 @@ struct JournalView: View {
     @State private var nameDrafts: [Field: String] = [:]
     @State private var templateError: String?
     @State private var addExerciseButtonHeight: CGFloat = 0
+    @State private var pinnedDateHeight: CGFloat = 52
+    @State private var workoutViewportHeight: CGFloat = 0
     @FocusState private var focusedField: Field?
 
     private let accent = Color(red: 0.78, green: 0.92, blue: 0.53)
@@ -174,7 +176,7 @@ struct JournalView: View {
         URL.applicationSupportDirectory.appending(path: "workouts.json")
     }
 
-    private var usesFloatingAddExerciseButton: Bool {
+    private var usesFloatingWorkoutControls: Bool {
         if #available(iOS 26.0, *) { return true }
         return false
     }
@@ -187,8 +189,18 @@ struct JournalView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(background)
             .navigationTitle("Подход")
+            .navigationBarTitleDisplayMode(usesFloatingWorkoutControls ? .inline : .automatic)
+            .overlay(alignment: .top) {
+                if #available(iOS 26.0, *) {
+                    pinnedDateBar
+                        .padding(.top, 8)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                            pinnedDateHeight = $0
+                        }
+                }
+            }
             .overlay(alignment: .bottom) {
-                if usesFloatingAddExerciseButton, showsAddExerciseButton {
+                if usesFloatingWorkoutControls, showsAddExerciseButton {
                     addExerciseButton
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                             addExerciseButtonHeight = $0
@@ -196,7 +208,7 @@ struct JournalView: View {
                 }
             }
             .safeAreaInset(edge: .bottom,
-                           spacing: usesFloatingAddExerciseButton && undo == nil ? 0 : nil) {
+                           spacing: usesFloatingWorkoutControls && undo == nil ? 0 : nil) {
                 if let undo {
                     HStack {
                         Text("Тренировка удалена")
@@ -204,7 +216,7 @@ struct JournalView: View {
                         Button("Отменить") { restore(undo) }
                     }.padding().background(panel)
                 }
-                if !usesFloatingAddExerciseButton, showsAddExerciseButton {
+                if !usesFloatingWorkoutControls, showsAddExerciseButton {
                     addExerciseButton
                         .background(background)
                 }
@@ -300,7 +312,7 @@ struct JournalView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     VStack(spacing: 6) {
-                        dateBar
+                        if !usesFloatingWorkoutControls { dateBar }
                         HStack {
                             Text("Тренировка")
                                 .font(.title3.weight(.semibold))
@@ -334,20 +346,38 @@ struct JournalView: View {
                     .id(key)
                 }
                 .padding(20)
-                .padding(.bottom, usesFloatingAddExerciseButton && showsAddExerciseButton ? addExerciseButtonHeight : 0)
+                .padding(.top, usesFloatingWorkoutControls ? pinnedDateHeight : 0)
+                .padding(.bottom, usesFloatingWorkoutControls && showsAddExerciseButton ? addExerciseButtonHeight : 0)
+                .id(WorkoutScrollTarget.top)
+            }
+            .onChange(of: dayKey) {
+                if usesFloatingWorkoutControls { proxy.scrollTo(WorkoutScrollTarget.top, anchor: .top) }
             }
             .onChange(of: focusedField) {
                 scrollToFocusedField(using: proxy)
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+            .onChange(of: pinnedDateHeight) {
+                scrollToFocusedField(using: proxy)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if usesFloatingWorkoutControls { workoutViewportHeight = height }
                 scrollToFocusedField(using: proxy)
             }
         }
     }
 
+    private enum WorkoutScrollTarget { case top }
+
     private func scrollToFocusedField(using proxy: ScrollViewProxy) {
         guard let focusedField else { return }
-        withAnimation { proxy.scrollTo(focusedField) }
+        let anchor: UnitPoint?
+        if usesFloatingWorkoutControls, workoutViewportHeight > pinnedDateHeight {
+            // Center the field in the part of the scroll view below the date capsule.
+            anchor = UnitPoint(x: 0.5, y: 0.5 + pinnedDateHeight / (2 * workoutViewportHeight))
+        } else {
+            anchor = nil
+        }
+        withAnimation { proxy.scrollTo(focusedField, anchor: anchor) }
     }
 
     @ViewBuilder private func sheetContent(_ item: Sheet) -> some View {
@@ -402,10 +432,7 @@ struct JournalView: View {
         HStack {
             dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
             Spacer()
-            Button {
-                finishEditing()
-                sheet = .calendar
-            } label: {
+            Button(action: openCalendar) {
                 Text(date.formatted(.dateTime.day().month(.wide).year()))
                     .font(.subheadline.weight(.semibold))
             }
@@ -415,6 +442,32 @@ struct JournalView: View {
         }
         .padding(.horizontal, 4)
         .background(panel, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @available(iOS 26.0, *)
+    private var pinnedDateBar: some View {
+        HStack(spacing: 0) {
+            dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
+            Button(action: openCalendar) {
+                Text(date.formatted(.dateTime.day().month(.wide)))
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 80, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(date.formatted(.dateTime.day().month(.wide).year()))
+            .accessibilityHint("Открывает календарь")
+            dayArrow(1, icon: "chevron.right", label: "Следующий день")
+        }
+        .padding(.horizontal, 4)
+        .glassEffect(.regular, in: Capsule())
+        .padding(.horizontal, 20)
+    }
+
+    private func openCalendar() {
+        finishEditing()
+        sheet = .calendar
     }
 
     private struct DeletedDay {
@@ -633,7 +686,12 @@ struct JournalView: View {
             finishEditing()
             date = Calendar.current.date(byAdding: .day, value: step, to: date) ?? date
         } label: {
-            Image(systemName: icon).frame(width: 44, height: 44)
+            let arrow = Image(systemName: icon).frame(width: 44, height: 44)
+            if usesFloatingWorkoutControls {
+                arrow.contentShape(Rectangle())
+            } else {
+                arrow
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
