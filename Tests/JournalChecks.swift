@@ -106,4 +106,24 @@ precondition(limitHistory.points.map { $0.source.id } == [eleven.id, twelve.id])
 precondition(limitHistory.record?.source.id == twelve.id)
 precondition(limitHistory.days.last?.sets.map(\.id) == [twelve.id, highReps.id])
 
+var collapse = ExerciseCardCollapseState()
+let exerciseIDs = (0..<7).map { _ in UUID() }
+let nextDay = "2026-12-10"
+for id in exerciseIDs {
+    precondition(!collapse.isCollapsed(id, on: trainingDay))
+}
+for index in [0, 3, 5] {
+    collapse.toggle(exerciseIDs[index], on: trainingDay)
+}
+precondition(exerciseIDs.filter { collapse.isCollapsed($0, on: trainingDay) } ==
+    [exerciseIDs[0], exerciseIDs[3], exerciseIDs[5]])
+precondition(exerciseIDs.allSatisfy { !collapse.isCollapsed($0, on: nextDay) })
+collapse.toggle(exerciseIDs[3], on: nextDay)
+collapse.toggle(exerciseIDs[3], on: trainingDay)
+precondition(!collapse.isCollapsed(exerciseIDs[3], on: trainingDay))
+precondition(collapse.isCollapsed(exerciseIDs[3], on: nextDay))
+precondition(collapse.isCollapsed(exerciseIDs[0], on: trainingDay))
+precondition(collapse.isCollapsed(exerciseIDs[5], on: trainingDay))
+precondition(!collapse.isCollapsed(UUID(), on: trainingDay))
+
 print("Journal checks passed")

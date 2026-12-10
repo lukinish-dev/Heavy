@@ -202,6 +202,20 @@ struct ExerciseHistory {
     }
 }
 
+struct ExerciseCardCollapseState {
+    private var collapsedByDay: [String: Set<UUID>] = [:]
+
+    func isCollapsed(_ id: UUID, on day: String) -> Bool {
+        collapsedByDay[day]?.contains(id) == true
+    }
+
+    mutating func toggle(_ id: UUID, on day: String) {
+        if collapsedByDay[day]?.remove(id) == nil {
+            collapsedByDay[day, default: []].insert(id)
+        }
+    }
+}
+
 struct JournalFile: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
     var data: Data
@@ -265,6 +279,7 @@ struct JournalView: View {
     @State private var pinnedControlsHeight: CGFloat = 48
     @State private var workoutHeaderOffset: CGFloat = 58
     @State private var workoutViewportHeight: CGFloat = 0
+    @State private var exerciseCardCollapse = ExerciseCardCollapseState()
     @FocusState private var focusedField: Field?
 
     private let accent = Color(red: 0.78, green: 0.92, blue: 0.53)
@@ -843,22 +858,52 @@ struct JournalView: View {
 
     private func exerciseCard(_ exercise: Exercise, on key: String) -> some View {
         let nameField = Field.name(day: key, exercise: exercise.id)
+        let isCollapsed = exerciseCardCollapse.isCollapsed(exercise.id, on: key)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 MuscleGroupIcon(group: exercise.muscleGroup)
-                TextField("Название упражнения", text: Binding(
-                    get: { nameDrafts[nameField] ?? journal.days[key]?.first { $0.id == exercise.id }?.name ?? exercise.name },
-                    set: { value in
-                        if journal.days[key]?.contains(where: { $0.id == exercise.id }) == true {
-                            nameDrafts[nameField] = value
+                if isCollapsed {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(exercise.name)
+                            .font(.headline)
+                        if !exercise.sets.isEmpty {
+                            Text("Подходы: \(exercise.sets.count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                ))
-                    .font(.headline)
-                    .focused($focusedField, equals: nameField)
-                    .submitLabel(.done)
-                    .onSubmit(finishEditing)
-                    .id(nameField)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField("Название упражнения", text: Binding(
+                        get: { nameDrafts[nameField] ?? journal.days[key]?.first { $0.id == exercise.id }?.name ?? exercise.name },
+                        set: { value in
+                            if journal.days[key]?.contains(where: { $0.id == exercise.id }) == true {
+                                nameDrafts[nameField] = value
+                            }
+                        }
+                    ))
+                        .font(.headline)
+                        .focused($focusedField, equals: nameField)
+                        .submitLabel(.done)
+                        .onSubmit(finishEditing)
+                        .id(nameField)
+                }
+                Button {
+                    if !isCollapsed {
+                        if pendingFocus?.exerciseID == exercise.id { pendingFocus = nil }
+                        if focusedField?.exerciseID == exercise.id { finishEditing() }
+                    }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        exerciseCardCollapse.toggle(exercise.id, on: key)
+                    }
+                } label: {
+                    Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCollapsed ? "Развернуть упражнение" : "Свернуть упражнение")
                 Menu {
                     Button("История") {
                         finishEditing()
@@ -881,35 +926,41 @@ struct JournalView: View {
                 }
                 .accessibilityLabel("Действия с упражнением")
             }
-            Toggle("С собственным весом", isOn: Binding(
-                get: { exercise.bodyweight == true },
-                set: { value in
-                    editExercise(exercise.id, on: key) { $0.bodyweight = value }
-                    if value, let focusedField, case .weight(let id, let set) = focusedField,
-                       id == exercise.id, journal.days[key]?.first(where: { $0.id == id })?.bodyweight == true {
-                        self.focusedField = .reps(exercise: id, set: set)
-                    }
-                }
-            )).font(.subheadline)
-            if !exercise.sets.isEmpty {
-                setsTable(exercise, on: key)
+            if !isCollapsed {
+                exerciseCardDetails(exercise, on: key)
             }
-
-            Button {
-                let set = LiftSet()
-                editExercise(exercise.id, on: key) { $0.sets.append(set) }
-                guard let saved = journal.days[key]?.first(where: { $0.id == exercise.id }),
-                      saved.sets.contains(where: { $0.id == set.id }) else { return }
-                pendingFocus = firstField(in: saved, for: set)
-            } label: {
-                Label("Подход", systemImage: "plus").font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 44)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(accent)
         }
         .padding(16)
         .background(panel, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    @ViewBuilder private func exerciseCardDetails(_ exercise: Exercise, on key: String) -> some View {
+        Toggle("С собственным весом", isOn: Binding(
+            get: { exercise.bodyweight == true },
+            set: { value in
+                editExercise(exercise.id, on: key) { $0.bodyweight = value }
+                if value, let focusedField, case .weight(let id, let set) = focusedField,
+                   id == exercise.id, journal.days[key]?.first(where: { $0.id == id })?.bodyweight == true {
+                    self.focusedField = .reps(exercise: id, set: set)
+                }
+            }
+        )).font(.subheadline)
+        if !exercise.sets.isEmpty {
+            setsTable(exercise, on: key)
+        }
+
+        Button {
+            let set = LiftSet()
+            editExercise(exercise.id, on: key) { $0.sets.append(set) }
+            guard let saved = journal.days[key]?.first(where: { $0.id == exercise.id }),
+                  saved.sets.contains(where: { $0.id == set.id }) else { return }
+            pendingFocus = firstField(in: saved, for: set)
+        } label: {
+            Label("Подход", systemImage: "plus").font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(accent)
     }
 
     private func setsTable(_ exercise: Exercise, on key: String) -> some View {
