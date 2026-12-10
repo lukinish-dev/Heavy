@@ -2,6 +2,8 @@ import SwiftUI
 import Charts
 import UniformTypeIdentifiers
 import UIKit
+import HealthKit
+import Observation
 import Foundation
 
 enum MuscleGroup: String, CaseIterable {
@@ -109,14 +111,64 @@ struct TrainingTemplate: Codable, Identifiable {
     var exercises: [Exercise]
 }
 
+struct WorkoutBodyMass: Codable {
+    let id: UUID
+    var kilograms: Double?
+
+    static func parse(_ text: String) -> Double? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard value.allSatisfy({ "0123456789.".contains($0) }),
+              let kilograms = Double(value), kilograms.isFinite, kilograms > 0 else { return nil }
+        return kilograms
+    }
+
+    static func display(_ kilograms: Double) -> String {
+        kilograms.formatted(.number.grouping(.never).precision(.fractionLength(0...3))
+            .locale(Locale(identifier: "ru_RU")))
+    }
+}
+
 struct JournalData: Codable {
     var days: [String: [Exercise]] = [:]
     var notes: [String: String] = [:]
     var templates: [TrainingTemplate] = []
+    // Optional for backups and journals created before per-workout weight was added.
+    var bodyMassByDay: [String: WorkoutBodyMass]?
+
+    func bodyMass(on day: String) -> Double? {
+        bodyMassByDay?[day]?.kilograms
+    }
+
+    private func hasRecordedBodyweightSet(on day: String) -> Bool {
+        days[day, default: []].contains { exercise in
+            exercise.bodyweight == true && exercise.sets.contains {
+                (Int($0.reps.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
+            }
+        }
+    }
+
+    mutating func captureBodyMass(on day: String, comparedTo previous: JournalData,
+                                  kilograms: Double?) -> UUID? {
+        guard bodyMassByDay?[day] == nil, !previous.hasRecordedBodyweightSet(on: day),
+              hasRecordedBodyweightSet(on: day) else { return nil }
+        let snapshot = WorkoutBodyMass(id: UUID(), kilograms: kilograms)
+        if bodyMassByDay == nil { bodyMassByDay = [:] }
+        bodyMassByDay?[day] = snapshot
+        return snapshot.id
+    }
+
+    mutating func completeBodyMass(_ kilograms: Double, on day: String, captureID: UUID) -> Bool {
+        guard bodyMassByDay?[day]?.id == captureID, bodyMass(on: day) == nil,
+              kilograms.isFinite, kilograms > 0 else { return false }
+        bodyMassByDay?[day]?.kilograms = kilograms
+        return true
+    }
 
     mutating func removeExercise(_ id: UUID, on day: String) {
         guard let remaining = days[day]?.filter({ $0.id != id }) else { return }
         days[day] = remaining.isEmpty ? nil : remaining
+        if remaining.isEmpty { bodyMassByDay?[day] = nil }
     }
 
     func introducesDuplicates(comparedTo previous: JournalData) -> Bool {
@@ -141,6 +193,7 @@ struct ExerciseHistory {
         var id: Date { date }
         let date: Date
         let sets: [LiftSet]
+        let bodyMass: Double?
     }
 
     struct Point: Identifiable {
@@ -148,6 +201,7 @@ struct ExerciseHistory {
         let date: Date
         let value: Double
         let source: LiftSet
+        let bodyMass: Double?
     }
 
     let bodyweight: Bool
@@ -174,14 +228,14 @@ struct ExerciseHistory {
                 (!bodyweight && !$0.weight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             guard !sets.isEmpty, let date = formatter.date(from: key) else { return nil }
-            return Day(date: date, sets: sets)
+            return Day(date: date, sets: sets, bodyMass: bodyweight ? journal.bodyMass(on: key) : nil)
         }
 
         points = days.compactMap { day in
             day.sets.compactMap { set -> Point? in
                 let value = bodyweight ? Self.positiveReps(set).map(Double.init) : Self.estimate(set)
                 guard let value else { return nil }
-                return Point(date: day.date, value: value, source: set)
+                return Point(date: day.date, value: value, source: set, bodyMass: day.bodyMass)
             }.max { $0.value < $1.value }
         }
     }
@@ -280,6 +334,8 @@ struct JournalView: View {
     @State private var workoutHeaderOffset: CGFloat = 58
     @State private var workoutViewportHeight: CGFloat = 0
     @State private var exerciseCardCollapse = ExerciseCardCollapseState()
+    @State private var bodyMassSettings = BodyMassSettings()
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var focusedField: Field?
 
     private let accent = Color(red: 0.78, green: 0.92, blue: 0.53)
@@ -371,6 +427,11 @@ struct JournalView: View {
             sheetContent(item)
         }
         .task { load() }
+        .task(id: scenePhase) {
+            if scenePhase == .active, bodyMassSettings.source == .health {
+                await bodyMassSettings.refreshHealth()
+            }
+        }
         .fileExporter(isPresented: $exporting, document: file, contentType: .json, defaultFilename: filename) {
             if case .failure = $0 { storageError = "Не удалось экспортировать файл." }
         }
@@ -550,6 +611,11 @@ struct JournalView: View {
         case .settings:
             sheetPage("Настройки") {
                 List {
+                    NavigationLink {
+                        BodyMassSettingsView(settings: bodyMassSettings)
+                    } label: {
+                        LabeledContent("Вес тела", value: bodyMassSettings.summary)
+                    }
                     Button("Сохранить резервную копию") { dismissThen { export(journal, as: "Podhod-backup") } }
                     Button("Импортировать файл") { dismissThen { importing = true } }
                 }
@@ -635,6 +701,7 @@ struct JournalView: View {
         var key: String
         var exercises: [Exercise]
         var note: String?
+        var bodyMass: WorkoutBodyMass?
     }
 
     private var dayMenu: some View {
@@ -771,10 +838,12 @@ struct JournalView: View {
     private func deleteDay() {
         let key = dayKey
         finishEditing()
-        let deleted = DeletedDay(key: key, exercises: exercises, note: journal.notes[key])
+        let deleted = DeletedDay(key: key, exercises: exercises, note: journal.notes[key],
+                                 bodyMass: journal.bodyMassByDay?[key])
         var updated = journal
         updated.days[key] = nil
         updated.notes[key] = nil
+        updated.bodyMassByDay?[key] = nil
         guard save(updated) else { return }
         undoTimer?.cancel()
         undo = deleted
@@ -787,6 +856,10 @@ struct JournalView: View {
     private func restore(_ deleted: DeletedDay) {
         var updated = journal
         updated.days[deleted.key] = deleted.exercises + (updated.days[deleted.key] ?? [])
+        if let snapshot = deleted.bodyMass {
+            if updated.bodyMassByDay == nil { updated.bodyMassByDay = [:] }
+            updated.bodyMassByDay?[deleted.key] = snapshot
+        }
         if let note = deleted.note {
             updated.notes[deleted.key] = [note, updated.notes[deleted.key]].compactMap { $0 }.joined(separator: "\n")
         }
@@ -849,9 +922,22 @@ struct JournalView: View {
             let current = journal.days[key]?.first { $0.id == exerciseID }?.sets.first { $0.id == set.id }
             return (current ?? set)[keyPath: field]
         } set: { value in
-            editExercise(exerciseID, on: key) { exercise in
-                guard let index = exercise.sets.firstIndex(where: { $0.id == set.id }) else { return }
-                exercise.sets[index][keyPath: field] = value
+            var updated = journal
+            guard var exercises = updated.days[key],
+                  let exerciseIndex = exercises.firstIndex(where: { $0.id == exerciseID }),
+                  let setIndex = exercises[exerciseIndex].sets.firstIndex(where: { $0.id == set.id }) else { return }
+            exercises[exerciseIndex].sets[setIndex][keyPath: field] = value
+            updated.days[key] = exercises
+            let source = bodyMassSettings.source
+            let captureID = updated.captureBodyMass(on: key, comparedTo: journal,
+                                                     kilograms: source == .manual ? bodyMassSettings.manualWeight : nil)
+            guard save(updated), source == .health, let captureID else { return }
+            Task {
+                guard let kilograms = await bodyMassSettings.refreshHealth() else { return }
+                var latest = journal
+                if latest.completeBodyMass(kilograms, on: key, captureID: captureID) {
+                    save(latest)
+                }
             }
         }
     }
@@ -870,6 +956,9 @@ struct JournalView: View {
                             Text("Подходы: \(exercise.sets.count)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        }
+                        if exercise.bodyweight == true, let kilograms = journal.bodyMass(on: key) {
+                            bodyMassCaption(kilograms)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -945,6 +1034,9 @@ struct JournalView: View {
                 }
             }
         )).font(.subheadline)
+        if exercise.bodyweight == true, let kilograms = journal.bodyMass(on: key) {
+            bodyMassCaption(kilograms)
+        }
         if !exercise.sets.isEmpty {
             setsTable(exercise, on: key)
         }
@@ -961,6 +1053,12 @@ struct JournalView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(accent)
+    }
+
+    private func bodyMassCaption(_ kilograms: Double) -> some View {
+        Text("Вес тела · \(WorkoutBodyMass.display(kilograms)) кг")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 
     private func setsTable(_ exercise: Exercise, on key: String) -> some View {
@@ -1099,6 +1197,230 @@ struct JournalView: View {
     }
 }
 
+@MainActor @Observable
+private final class BodyMassSettings {
+    enum Source: String, CaseIterable {
+        case manual, health
+
+        var title: String {
+            switch self {
+            case .manual: "Вручную"
+            case .health: "Из Apple Здоровья"
+            }
+        }
+    }
+
+    struct Measurement {
+        let kilograms: Double
+        let date: Date
+    }
+
+    enum HealthStatus {
+        case idle, loading, unavailable, noMeasurement, failed
+        case measurement(Measurement)
+    }
+
+    private let store = HKHealthStore()
+    private let defaults: UserDefaults
+    private var refreshID = UUID()
+    private(set) var source: Source
+    private(set) var manualWeight: Double?
+    private(set) var healthStatus: HealthStatus = .idle
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        source = defaults.string(forKey: "bodyMass.source").flatMap(Source.init(rawValue:)) ?? .manual
+        let saved = defaults.double(forKey: "bodyMass.manualWeight")
+        manualWeight = saved.isFinite && saved > 0 ? saved : nil
+    }
+
+    var summary: String {
+        switch source {
+        case .manual:
+            if let manualWeight { return "\(WorkoutBodyMass.display(manualWeight)) кг" }
+        case .health:
+            if case .measurement(let measurement) = healthStatus {
+                return "\(WorkoutBodyMass.display(measurement.kilograms)) кг"
+            }
+        }
+        return "Не указан"
+    }
+
+    func select(_ source: Source) {
+        self.source = source
+        defaults.set(source.rawValue, forKey: "bodyMass.source")
+        refreshID = UUID()
+        healthStatus = .idle
+    }
+
+    func setManualWeight(_ kilograms: Double?) {
+        manualWeight = kilograms
+        if let kilograms {
+            defaults.set(kilograms, forKey: "bodyMass.manualWeight")
+        } else {
+            defaults.removeObject(forKey: "bodyMass.manualWeight")
+        }
+    }
+
+    func requestHealthAccess() async {
+        guard source == .health else { return }
+        guard HKHealthStore.isHealthDataAvailable(),
+              let type = HKObjectType.quantityType(forIdentifier: .bodyMass) else {
+            healthStatus = .unavailable
+            return
+        }
+        let requestID = UUID()
+        refreshID = requestID
+        healthStatus = .loading
+        do {
+            // HealthKit intentionally does not expose whether individual read permissions were granted.
+            try await store.requestAuthorization(toShare: [], read: [type])
+            if source == .health { await refreshHealth() }
+        } catch {
+            if refreshID == requestID, source == .health { healthStatus = .failed }
+        }
+    }
+
+    @discardableResult
+    func refreshHealth() async -> Double? {
+        let requestID = UUID()
+        refreshID = requestID
+        if source == .health { healthStatus = .loading }
+        let status = await readLatestHealthMass()
+        if !Task.isCancelled, refreshID == requestID, source == .health {
+            healthStatus = status
+        }
+        if case .measurement(let measurement) = status { return measurement.kilograms }
+        return nil
+    }
+
+    private func readLatestHealthMass() async -> HealthStatus {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let type = HKObjectType.quantityType(forIdentifier: .bodyMass) else { return .unavailable }
+        let predicate = HKQuery.predicateForSamples(withStart: nil, end: Date(), options: .strictEndDate)
+        let query = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: type, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\HKQuantitySample.endDate, order: .reverse)],
+            limit: 1
+        )
+        do {
+            guard let sample = try await query.result(for: store).first else { return .noMeasurement }
+            let kilograms = sample.quantity.doubleValue(for: .gramUnit(with: .kilo))
+            guard kilograms.isFinite, kilograms > 0 else { return .noMeasurement }
+            return .measurement(Measurement(kilograms: kilograms, date: sample.endDate))
+        } catch {
+            return .failed
+        }
+    }
+}
+
+private struct BodyMassSettingsView: View {
+    let settings: BodyMassSettings
+    @State private var draft: String
+
+    init(settings: BodyMassSettings) {
+        self.settings = settings
+        _draft = State(initialValue: settings.manualWeight.map(WorkoutBodyMass.display) ?? "")
+    }
+
+    private var draftWeight: Double? { WorkoutBodyMass.parse(draft) }
+
+    private var isLoading: Bool {
+        if case .loading = settings.healthStatus { return true }
+        return false
+    }
+
+    var body: some View {
+        Form {
+            Section("Текущий вес") {
+                LabeledContent("Вес тела", value: settings.summary)
+                LabeledContent("Источник", value: settings.source.title)
+                if settings.source == .health, case .measurement(let measurement) = settings.healthStatus {
+                    LabeledContent("Дата замера", value: measurement.date.formatted(
+                        .dateTime.day().month(.wide).year().locale(Locale(identifier: "ru_RU"))
+                    ))
+                }
+            }
+            Section("Источник веса тела") {
+                Picker("Источник", selection: Binding(
+                    get: { settings.source },
+                    set: { source in
+                        settings.select(source)
+                        if source == .health { Task { await settings.requestHealthAccess() } }
+                    }
+                )) {
+                    ForEach(BodyMassSettings.Source.allCases, id: \.self) { source in
+                        Text(source.title).tag(source)
+                    }
+                }
+            }
+            if settings.source == .manual {
+                Section {
+                    TextField("Вес в кг, например 87,6", text: $draft)
+                        .keyboardType(.decimalPad)
+                        .accessibilityLabel("Вес тела в килограммах")
+                    Button("Сохранить вес", action: saveManualWeight)
+                        .disabled(draftWeight == nil)
+                    if settings.manualWeight != nil {
+                        Button("Очистить ручной вес", role: .destructive) {
+                            settings.setManualWeight(nil)
+                            draft = ""
+                        }
+                    }
+                } header: {
+                    Text("Ручной ввод")
+                } footer: {
+                    if !draft.isEmpty, draftWeight == nil {
+                        Text("Введите положительный вес. Можно использовать запятую или точку.")
+                    }
+                }
+            } else {
+                Section("Apple Здоровье") {
+                    healthStatus
+                    Button("Запросить доступ к весу тела") {
+                        Task { await settings.requestHealthAccess() }
+                    }
+                    .disabled(isLoading)
+                    if case .measurement = settings.healthStatus {
+                        Button("Обновить замер") { Task { await settings.refreshHealth() } }
+                    } else {
+                        Button("Ввести вес вручную") { settings.select(.manual) }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Вес тела")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if settings.source == .health { await settings.refreshHealth() }
+        }
+    }
+
+    @ViewBuilder private var healthStatus: some View {
+        switch settings.healthStatus {
+        case .idle, .loading:
+            ProgressView("Получение замера…")
+        case .unavailable:
+            Text("Чтение из «Здоровья» недоступно на этом устройстве. Укажите вес вручную.")
+                .foregroundStyle(.secondary)
+        case .noMeasurement:
+            Text("Нет доступного замера веса тела. Проверьте записи и разрешение на чтение в «Здоровье» или укажите вес вручную.")
+                .foregroundStyle(.secondary)
+        case .failed:
+            Text("Не удалось прочитать вес. Проверьте доступ в «Здоровье» или укажите вес вручную.")
+                .foregroundStyle(.secondary)
+        case .measurement:
+            EmptyView()
+        }
+    }
+
+    private func saveManualWeight() {
+        guard let draftWeight else { return }
+        settings.setManualWeight(draftWeight)
+        draft = WorkoutBodyMass.display(draftWeight)
+    }
+}
+
 private struct ExerciseHistoryView: View {
     let history: ExerciseHistory
     let accent: Color
@@ -1164,7 +1486,7 @@ private struct ExerciseHistoryView: View {
                                     Text("Подход \(index + 1)")
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Text(approach(set))
+                                    Text(approach(set, bodyMass: day.bodyMass))
                                         .monospacedDigit()
                                 }
                                 .accessibilityElement(children: .combine)
@@ -1237,7 +1559,7 @@ private struct ExerciseHistoryView: View {
     }
 
     private func result(_ point: ExerciseHistory.Point) -> String {
-        if history.bodyweight { return approach(point.source) }
+        if history.bodyweight { return approach(point.source, bodyMass: point.bodyMass) }
         if Int(point.source.reps.trimmingCharacters(in: .whitespacesAndNewlines)) == 1 {
             return "\(point.source.weight.trimmingCharacters(in: .whitespacesAndNewlines)) кг"
         }
@@ -1249,10 +1571,14 @@ private struct ExerciseHistoryView: View {
         return history.bodyweight ? date : "\(date) · \(approach(point.source))"
     }
 
-    private func approach(_ set: LiftSet) -> String {
+    private func approach(_ set: LiftSet, bodyMass: Double? = nil) -> String {
         let reps = set.reps.trimmingCharacters(in: .whitespacesAndNewlines)
         let weight = set.weight.trimmingCharacters(in: .whitespacesAndNewlines)
-        if history.bodyweight { return "\(reps.isEmpty ? "—" : reps) повт." }
+        if history.bodyweight {
+            let result = "\(reps.isEmpty ? "—" : reps) повт."
+            if let bodyMass { return "\(result) · вес тела \(WorkoutBodyMass.display(bodyMass)) кг" }
+            return result
+        }
         return "\(weight.isEmpty ? "—" : weight) кг × \(reps.isEmpty ? "—" : reps)"
     }
 }

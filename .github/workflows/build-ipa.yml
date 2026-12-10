@@ -30,6 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           test -f build/Podhod.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :NSHealthShareUsageDescription' build/Podhod.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.healthkit' Podhod/Podhod.entitlements)" = "true"
           test -x build/Podhod.app/Podhod
           mkdir -p Payload
           ditto build/Podhod.app Payload/Podhod.app

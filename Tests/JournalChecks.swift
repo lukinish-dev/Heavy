@@ -126,4 +126,58 @@ precondition(collapse.isCollapsed(exerciseIDs[0], on: trainingDay))
 precondition(collapse.isCollapsed(exerciseIDs[5], on: trainingDay))
 precondition(!collapse.isCollapsed(UUID(), on: trainingDay))
 
+precondition(WorkoutBodyMass.parse(" 87,6 ") == 87.6)
+precondition(WorkoutBodyMass.parse("87.6") == 87.6)
+precondition(["", "0", "-87", "NaN", "inf", "87,6.1"].allSatisfy { WorkoutBodyMass.parse($0) == nil })
+
+let oldJSON = Data(#"{"days":{},"notes":{},"templates":[]}"#.utf8)
+var weightJournal = try JSONDecoder().decode(JournalData.self, from: oldJSON)
+precondition(weightJournal.bodyMassByDay == nil)
+let firstMassDay = "2026-12-10"
+let nextMassDay = "2026-12-11"
+let healthMassDay = "2026-12-12"
+let missingMassDay = "2026-12-13"
+let legacyMassDay = "2026-12-08"
+let pullUp = Exercise(name: "Подтягивания", sets: [LiftSet(reps: "10")], bodyweight: true)
+let dip = Exercise(name: "Брусья", sets: [LiftSet(reps: "6")], bodyweight: true)
+weightJournal.days[legacyMassDay] = [pullUp]
+var beforeSet = weightJournal
+weightJournal.days[firstMassDay] = [Exercise(name: pullUp.name, sets: [LiftSet()], bodyweight: true)]
+precondition(weightJournal.captureBodyMass(on: firstMassDay, comparedTo: beforeSet, kilograms: 87.6) == nil)
+beforeSet = weightJournal
+weightJournal.days[firstMassDay] = [pullUp]
+precondition(weightJournal.captureBodyMass(on: firstMassDay, comparedTo: beforeSet, kilograms: 87.6) != nil)
+beforeSet = weightJournal
+weightJournal.days[firstMassDay]?.append(dip)
+precondition(weightJournal.captureBodyMass(on: firstMassDay, comparedTo: beforeSet, kilograms: 90) == nil)
+precondition(weightJournal.captureBodyMass(on: legacyMassDay, comparedTo: beforeSet, kilograms: 90) == nil)
+
+beforeSet = weightJournal
+weightJournal.days[nextMassDay] = [pullUp.templateCopy]
+precondition(weightJournal.bodyMass(on: nextMassDay) == nil)
+precondition(weightJournal.captureBodyMass(on: nextMassDay, comparedTo: beforeSet, kilograms: 90) == nil)
+beforeSet = weightJournal
+weightJournal.days[nextMassDay]?[0].sets = [LiftSet(reps: "12")]
+precondition(weightJournal.captureBodyMass(on: nextMassDay, comparedTo: beforeSet, kilograms: 90) != nil)
+
+beforeSet = weightJournal
+weightJournal.days[healthMassDay] = [pullUp]
+let capture = weightJournal.captureBodyMass(on: healthMassDay, comparedTo: beforeSet, kilograms: nil)!
+precondition(!weightJournal.completeBodyMass(89.4, on: healthMassDay, captureID: UUID()))
+precondition(weightJournal.completeBodyMass(89.4, on: healthMassDay, captureID: capture))
+precondition(!weightJournal.completeBodyMass(91, on: healthMassDay, captureID: capture))
+beforeSet = weightJournal
+weightJournal.days[missingMassDay] = [pullUp]
+precondition(weightJournal.captureBodyMass(on: missingMassDay, comparedTo: beforeSet, kilograms: nil) != nil)
+precondition(weightJournal.bodyMass(on: missingMassDay) == nil)
+precondition(weightJournal.captureBodyMass(on: missingMassDay, comparedTo: beforeSet, kilograms: 91) == nil)
+
+let persistedWeights = try JSONDecoder().decode(JournalData.self, from: JSONEncoder().encode(weightJournal))
+let massHistory = ExerciseHistory(exercise: pullUp, journal: persistedWeights)
+precondition(massHistory.points.map(\.bodyMass) == [nil, 87.6, 90, 89.4, nil])
+precondition(massHistory.points.map(\.value) == [10, 10, 12, 10, 10])
+precondition(ExerciseHistory(exercise: dip, journal: persistedWeights).latest?.bodyMass == 87.6)
+weightJournal.removeExercise(pullUp.id, on: healthMassDay)
+precondition(weightJournal.bodyMass(on: healthMassDay) == nil)
+
 print("Journal checks passed")
