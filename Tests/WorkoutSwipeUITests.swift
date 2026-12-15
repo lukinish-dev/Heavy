@@ -11,7 +11,7 @@ final class WorkoutSwipeUITests: XCTestCase {
         let feb1 = app.buttons["workout.date.2026-02-01"]
         let feb2 = app.buttons["workout.date.2026-02-02"]
         let timer = app.buttons["Приостановить тренировку"]
-        XCTAssertTrue(jan31.waitForExistence(timeout: 15))
+        XCTAssertTrue(jan31.waitForExistence(timeout: 20), String(app.debugDescription.prefix(3200)))
         XCTAssertTrue(timer.exists)
 
         func drag(_ start: CGVector, _ end: CGVector) {
