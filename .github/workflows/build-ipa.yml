@@ -30,6 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           test -f build/Podhod.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Podhod.app/Info.plist)" = "0.1"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/Podhod.app/Info.plist)" = "2"
           if /usr/libexec/PlistBuddy -c "Print :NSHealthShareUsageDescription" build/Podhod.app/Info.plist; then exit 1; fi
           test -x build/Podhod.app/Podhod
           mkdir -p Payload

@@ -374,9 +374,7 @@ struct JournalView: View {
     @State private var pendingFocus: Field?
     @State private var nameDrafts: [Field: String] = [:]
     @State private var templateError: String?
-    @State private var addExerciseButtonHeight: CGFloat = 0
     @State private var pinnedControlsHeight: CGFloat = 48
-    @State private var workoutHeaderOffset: CGFloat = 58
     @State private var workoutViewportHeight: CGFloat = 0
     @State private var exerciseCardCollapse = ExerciseCardCollapseState()
     @State private var bodyMassSettings = BodyMassSettings()
@@ -408,32 +406,13 @@ struct JournalView: View {
         return false
     }
 
-    private var showsAddExerciseButton: Bool { focusedField == nil }
-
     var body: some View {
         NavigationStack {
             workoutScroll
             .scrollDismissesKeyboard(.interactively)
             .background(background)
             .toolbar(.hidden, for: .navigationBar)
-            .overlay(alignment: .top) {
-                pinnedWorkoutControls
-                    .padding(.top, 4)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                        pinnedControlsHeight = $0
-                    }
-                    .offset(y: workoutHeaderOffset)
-            }
-            .overlay(alignment: .bottom) {
-                if usesFloatingWorkoutControls, showsAddExerciseButton {
-                    addExerciseButton
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                            addExerciseButtonHeight = $0
-                        }
-                }
-            }
-            .safeAreaInset(edge: .bottom,
-                           spacing: usesFloatingWorkoutControls && undo == nil ? 0 : nil) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let undo {
                     HStack {
                         Text("Тренировка удалена")
@@ -441,9 +420,8 @@ struct JournalView: View {
                         Button("Отменить") { restore(undo) }
                     }.padding().background(panel)
                 }
-                if !usesFloatingWorkoutControls, showsAddExerciseButton {
-                    addExerciseButton
-                        .background(background)
+                if focusedField == nil {
+                    workoutActions
                 }
             }
             .toolbar {
@@ -498,59 +476,72 @@ struct JournalView: View {
         }
     }
 
-    private var addExerciseButton: some View {
-        let label = Label("Упражнение", systemImage: "plus")
-            .font(.headline)
-            .frame(maxWidth: .infinity, minHeight: 52)
-        let openExerciseForm = {
+    private var workoutActions: some View {
+        GeometryReader { geometry in
+            HStack(spacing: 10) {
+                WorkoutControl(session: journal.activeWorkout) {
+                    var updated = journal
+                    updated.toggleWorkout(on: dayKey, manualWeight: bodyMassSettings.manualWeight, at: Date())
+                    save(updated)
+                } finish: { id in
+                    var updated = journal
+                    guard updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
+                          save(updated) else { return }
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+                .tint(accent)
+                .frame(width: (geometry.size.width - 10) * 0.56)
+                addExerciseButton
+            }
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .disabled(!storageReady)
+        }
+        .frame(height: 60)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(usesFloatingWorkoutControls ? Color.clear : background)
+    }
+
+    @ViewBuilder private var addExerciseButton: some View {
+        let control = Button {
             name = ""
             sheet = .exercise
+        } label: {
+            Label("Упражнение", systemImage: "plus")
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
-
-        return Group {
-            if #available(iOS 26.0, *) {
-                Button(action: openExerciseForm) {
-                    label.foregroundStyle(accent)
-                }
-                .buttonStyle(.glass)
-            } else {
-                Button(action: openExerciseForm) {
-                    label
-                        .foregroundStyle(.black)
-                        .background(accent, in: RoundedRectangle(cornerRadius: 16))
-                }
-                .buttonStyle(.plain)
-            }
+        if #available(iOS 26.0, *) {
+            control.buttonStyle(.glass)
+        } else {
+            control.buttonStyle(.bordered)
         }
-        .disabled(!storageReady)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 8)
     }
 
     private var workoutScroll: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        workoutBrandRow
-                            .padding(.bottom, 10)
-                            .onGeometryChange(for: CGFloat.self) {
-                                max(0, $0.frame(in: .named(WorkoutScrollTarget.viewport)).maxY)
-                            } action: {
-                                workoutHeaderOffset = $0
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    workoutBrandRow
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
+                        .padding(.bottom, 10)
+                        .id(WorkoutScrollTarget.top)
+                    Section {
+                        workoutEntries
+                            .padding(.horizontal, 20)
+                            .padding(.top, 18)
+                            .padding(.bottom, 20)
+                    } header: {
+                        pinnedWorkoutControls
+                            .padding(.top, 4)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                                pinnedControlsHeight = $0
                             }
-                        Color.clear.frame(height: pinnedControlsHeight)
-                            .accessibilityHidden(true)
                     }
-                    workoutEntries
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 4)
-                .padding(.bottom, 20)
-                .padding(.bottom, usesFloatingWorkoutControls && showsAddExerciseButton ? addExerciseButtonHeight : 0)
-                .id(WorkoutScrollTarget.top)
             }
-            .coordinateSpace(name: WorkoutScrollTarget.viewport)
             .onChange(of: dayKey) {
                 proxy.scrollTo(WorkoutScrollTarget.top, anchor: .top)
             }
@@ -595,7 +586,7 @@ struct JournalView: View {
         }
     }
 
-    private enum WorkoutScrollTarget: Hashable { case top, viewport }
+    private enum WorkoutScrollTarget: Hashable { case top }
 
     private func scrollToFocusedField(using proxy: ScrollViewProxy) {
         guard let focusedField else { return }
@@ -672,17 +663,6 @@ struct JournalView: View {
                 .accessibilityLabel("Подход")
                 .accessibilityAddTraits(.isHeader)
             Spacer()
-            WorkoutControl(session: journal.activeWorkout) {
-                var updated = journal
-                updated.toggleWorkout(on: dayKey, manualWeight: bodyMassSettings.manualWeight, at: Date())
-                save(updated)
-            } finish: { id in
-                var updated = journal
-                guard updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
-                      save(updated) else { return }
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            }
-            .disabled(!storageReady)
             Button { sheet = .settings } label: {
                 workoutControlIcon("gearshape")
             }
@@ -1604,22 +1584,14 @@ private struct WorkoutControl: View {
 
     var body: some View {
         if let session {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let seconds = Int(session.elapsed(at: context.date))
-                Text(String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(running ? Color.primary : Color.secondary)
-                    .fixedSize()
-            }
             button
                 .overlay {
                     // One recognizer owns the touch through release, even after a successful hold.
-                    Circle()
+                    Capsule()
                         .trim(from: 0, to: holding ? 1 : 0)
-                        .stroke(Color.accentColor, lineWidth: 3)
-                        .rotationEffect(.degrees(-90))
+                        .stroke(Color.white, lineWidth: 3)
                         .animation(holding ? .linear(duration: holdDuration) : nil, value: holding)
-                        .contentShape(Circle())
+                        .contentShape(Capsule())
                         .gesture(
                             LongPressGesture(minimumDuration: holdDuration)
                                 .updating($holding) { pressing, state, _ in state = pressing }
@@ -1643,16 +1615,32 @@ private struct WorkoutControl: View {
 
     @ViewBuilder private var button: some View {
         let control = Button(action: toggle) {
-            Image(systemName: running ? "pause.fill" : "play.fill")
-                .font(.body.weight(.semibold))
-                .frame(width: 22, height: 22)
+            Group {
+                if let session {
+                    VStack(spacing: 2) {
+                        HStack(spacing: 5) {
+                            Image(systemName: running ? "pause.fill" : "play.fill")
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                let seconds = Int(session.elapsed(at: context.date))
+                                Text(String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
+                                    .monospacedDigit()
+                            }
+                        }
+                        Label("Завершить · держать 1 с", systemImage: "hand.tap")
+                            .font(.caption.weight(.medium))
+                    }
+                } else {
+                    Label("Начать тренировку", systemImage: "play.fill")
+                }
+            }
+            .foregroundStyle(.black)
+            .frame(maxWidth: .infinity, minHeight: 44)
         }
-        .controlSize(.large)
-        .buttonBorderShape(.circle)
+        .buttonBorderShape(.capsule)
         if #available(iOS 26.0, *) {
-            control.buttonStyle(.glass)
+            control.buttonStyle(.glassProminent)
         } else {
-            control.buttonStyle(.bordered)
+            control.buttonStyle(.borderedProminent)
         }
     }
 }
