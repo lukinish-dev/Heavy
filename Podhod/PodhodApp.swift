@@ -155,7 +155,7 @@ struct WorkoutSession: Codable, Identifiable {
     }
 }
 
-struct CompletedWorkout: Codable, Identifiable {
+struct CompletedWorkout: Codable, Identifiable, Equatable {
     let id: UUID
     let day: String
     let startedAt: Date
@@ -203,19 +203,46 @@ struct JournalData: Codable {
         completedWorkouts?.filter { $0.day == day } ?? []
     }
 
-    mutating func toggleWorkout(on day: String, manualWeight: Double?, at now: Date) {
-        if var session = activeWorkout {
-            session.accumulated = session.elapsed(at: now)
-            session.runningSince = session.runningSince == nil ? now : nil
-            activeWorkout = session
-        } else {
-            activeWorkout = WorkoutSession(id: UUID(), day: day, startedAt: now,
-                                           kilograms: bodyMass(on: day) ?? manualWeight, runningSince: now)
-        }
+    // A day is one workout. Older journals may contain multiple results in any order.
+    func firstCompletion(on day: String) -> CompletedWorkout? {
+        completions(on: day).min { $0.endedAt < $1.endedAt }
+    }
+
+    // Build 3 could leave a second timer running for an already completed day.
+    var currentWorkout: WorkoutSession? {
+        guard let session = activeWorkout, firstCompletion(on: session.day) == nil else { return nil }
+        return session
+    }
+
+    var workoutDays: Set<String> {
+        var keys = Set(days.compactMap { $0.value.isEmpty ? nil : $0.key })
+        for result in completedWorkouts ?? [] { keys.insert(result.day) }
+        if let activeWorkout { keys.insert(activeWorkout.day) }
+        return keys
+    }
+
+    func canStart(on day: String) -> Bool {
+        currentWorkout == nil && firstCompletion(on: day) == nil
+    }
+
+    mutating func startWorkout(on day: String, manualWeight: Double?, at now: Date) -> Bool {
+        guard canStart(on: day) else { return false }
+        activeWorkout = WorkoutSession(id: UUID(), day: day, startedAt: now,
+                                       kilograms: bodyMass(on: day) ?? manualWeight, runningSince: now)
+        return true
+    }
+
+    mutating func setPaused(_ paused: Bool, id: UUID, at now: Date) -> Bool {
+        guard var session = currentWorkout, session.id == id,
+              paused == (session.runningSince != nil) else { return false }
+        session.accumulated = session.elapsed(at: now)
+        session.runningSince = paused ? nil : now
+        activeWorkout = session
+        return true
     }
 
     mutating func finishWorkout(id: UUID, manualWeight: Double?, at now: Date) -> Bool {
-        guard let session = activeWorkout, session.id == id,
+        guard let session = currentWorkout, session.id == id,
               completedWorkouts?.contains(where: { $0.id == id }) != true else { return false }
         let result = CompletedWorkout(id: id, day: session.day, startedAt: session.startedAt,
                                       endedAt: now, duration: session.elapsed(at: now),
@@ -224,6 +251,25 @@ struct JournalData: Codable {
         completedWorkouts?.append(result)
         activeWorkout = nil
         return true
+    }
+
+    // Ordinary saves can append only the result of the previously active session.
+    // Backups and day deletion/undo move whole records, including legacy duplicates.
+    func isValidWorkoutUpdate(from previous: JournalData) -> Bool {
+        let before = previous.completedWorkouts ?? []
+        let after = completedWorkouts ?? []
+        if before != after {
+            guard let session = previous.currentWorkout, activeWorkout == nil,
+                  after.count == before.count + 1, after.starts(with: before),
+                  let result = after.last else { return false }
+            return result.id == session.id && result.day == session.day && result.startedAt == session.startedAt
+        }
+        if let session = previous.currentWorkout {
+            return activeWorkout?.id == session.id && activeWorkout?.day == session.day &&
+                activeWorkout?.startedAt == session.startedAt
+        }
+        guard let activeWorkout else { return true }
+        return previous.activeWorkout?.id == activeWorkout.id || previous.canStart(on: activeWorkout.day)
     }
 
     func bodyMass(on day: String) -> Double? {
@@ -499,7 +545,7 @@ struct JournalView: View {
                     if pendingRestore.introducesDuplicates(comparedTo: JournalData()) {
                         storageError = "В резервной копии есть повторяющиеся упражнения за один день."
                     } else {
-                        _ = save(pendingRestore)
+                        _ = save(pendingRestore, replacingRecords: true)
                     }
                 }
                 pendingRestore = nil
@@ -519,9 +565,11 @@ struct JournalView: View {
     private var workoutActions: some View {
         GeometryReader { geometry in
             HStack(spacing: 10) {
-                workoutAction
-                    .tint(accent)
-                    .frame(width: (geometry.size.width - 10) * 0.56)
+                if journal.firstCompletion(on: dayKey) == nil {
+                    workoutAction
+                        .tint(accent)
+                        .frame(width: (geometry.size.width - 10) * 0.56)
+                }
                 addExerciseButton
             }
             .font(.subheadline.weight(.semibold))
@@ -536,7 +584,9 @@ struct JournalView: View {
     }
 
     @ViewBuilder private var workoutAction: some View {
-        if let session = journal.activeWorkout, session.day != dayKey,
+        let key = dayKey
+        let session = journal.currentWorkout
+        if let session, session.day != key,
            let activeDate = JournalDay.date(for: session.day) {
             Button {
                 date = activeDate
@@ -548,14 +598,24 @@ struct JournalView: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
-        } else {
-            WorkoutControl(session: journal.activeWorkout) {
+        } else if session?.day == key || journal.canStart(on: key) {
+            WorkoutControl(session: session) {
+                guard key == dayKey else { return }
                 var updated = journal
-                updated.toggleWorkout(on: dayKey, manualWeight: bodyMassSettings.manualWeight, at: Date())
-                save(updated)
+                if let session {
+                    guard updated.setPaused(session.runningSince != nil, id: session.id, at: Date()) else { return }
+                } else {
+                    guard updated.startWorkout(on: key, manualWeight: bodyMassSettings.manualWeight, at: Date()) else { return }
+                }
+                guard save(updated) else { return }
+                if undo?.key == key, undo?.completions.isEmpty == false {
+                    undoTimer?.cancel()
+                    undo = nil
+                }
             } finish: { id in
                 var updated = journal
-                guard updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
+                guard key == dayKey, updated.currentWorkout?.day == key,
+                      updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
                       save(updated) else { return }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             }
@@ -618,7 +678,7 @@ struct JournalView: View {
 
     private var workoutEntries: some View {
         VStack(alignment: .leading, spacing: 22) {
-            ForEach(journal.completions(on: dayKey)) { workout in
+            if let workout = journal.firstCompletion(on: dayKey) {
                 Text(workout.summary)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(accent)
@@ -666,14 +726,13 @@ struct JournalView: View {
     @ViewBuilder private func sheetContent(_ item: Sheet) -> some View {
         switch item {
         case .calendar:
-            DatePicker("Дата тренировки", selection: $date, displayedComponents: .date)
-                .datePickerStyle(.graphical)
-                .padding(20)
+            WorkoutCalendar(date: $date, workoutDays: journal.workoutDays)
+                .padding(.horizontal, 16)
                 .safeAreaInset(edge: .bottom) {
                     Button("Готово") { sheet = nil }
                         .padding()
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.height(460), .large])
         case .exercise:
             ExerciseEntry(name: $name, accent: accent) { muscle, bodyweight in
                 let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -812,7 +871,7 @@ struct JournalView: View {
             Button(role: .destructive, action: deleteDay) {
                 Label("Удалить тренировку", systemImage: "trash")
             }
-            .disabled(journal.activeWorkout?.day == dayKey ||
+            .disabled(journal.currentWorkout?.day == dayKey ||
                       (exercises.isEmpty && journal.notes[dayKey] == nil && journal.completions(on: dayKey).isEmpty))
         } label: {
             workoutControlIcon("ellipsis")
@@ -934,11 +993,13 @@ struct JournalView: View {
         let deleted = DeletedDay(key: key, exercises: exercises, note: journal.notes[key],
                                  bodyMass: journal.bodyMassByDay?[key], completions: journal.completions(on: key))
         var updated = journal
+        guard updated.currentWorkout?.day != key else { return }
+        if updated.activeWorkout?.day == key { updated.activeWorkout = nil }
         updated.completedWorkouts?.removeAll { $0.day == key }
         updated.days[key] = nil
         updated.notes[key] = nil
         updated.bodyMassByDay?[key] = nil
-        guard save(updated) else { return }
+        guard save(updated, replacingRecords: true) else { return }
         undoTimer?.cancel()
         undo = deleted
         undoTimer = Task { @MainActor in
@@ -952,6 +1013,8 @@ struct JournalView: View {
         let exercises = deleted.exercises + (updated.days[deleted.key] ?? [])
         if !exercises.isEmpty { updated.days[deleted.key] = exercises }
         if !deleted.completions.isEmpty {
+            guard updated.currentWorkout?.day != deleted.key,
+                  updated.firstCompletion(on: deleted.key) == nil else { return }
             updated.completedWorkouts = (updated.completedWorkouts ?? []) + deleted.completions
         }
         if let snapshot = deleted.bodyMass {
@@ -961,7 +1024,7 @@ struct JournalView: View {
         if let note = deleted.note {
             updated.notes[deleted.key] = [note, updated.notes[deleted.key]].compactMap { $0 }.joined(separator: "\n")
         }
-        if save(updated) { undoTimer?.cancel(); undo = nil }
+        if save(updated, replacingRecords: true) { undoTimer?.cancel(); undo = nil }
     }
 
     private func moveExercise(_ id: UUID, on key: String, by offset: Int) {
@@ -1238,7 +1301,7 @@ struct JournalView: View {
         do {
             let data = try Data(contentsOf: storageURL)
             journal = try JournalData.decodeJournal(data)
-            if let session = journal.activeWorkout, let activeDate = JournalDay.date(for: session.day) {
+            if let session = journal.currentWorkout, let activeDate = JournalDay.date(for: session.day) {
                 date = activeDate
             }
             storageReady = true
@@ -1258,8 +1321,10 @@ struct JournalView: View {
 
     private static let duplicateMessage = "Это упражнение уже есть в тренировке за этот день."
 
-    @discardableResult private func save(_ updated: JournalData, reportError: Bool = true) -> Bool {
+    @discardableResult private func save(_ updated: JournalData, reportError: Bool = true,
+                                         replacingRecords: Bool = false) -> Bool {
         guard storageReady else { return false }
+        guard replacingRecords || updated.isValidWorkoutUpdate(from: journal) else { return false }
         guard !updated.introducesDuplicates(comparedTo: journal) else {
             if reportError { storageError = Self.duplicateMessage }
             return false
@@ -1632,6 +1697,79 @@ struct ExerciseEntry: View {
         .overlay {
             MuscleGroupMenuButton(selection: $muscle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct WorkoutCalendar: UIViewRepresentable {
+    @Binding var date: Date
+    let workoutDays: Set<String>
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(date: $date, workoutDays: workoutDays)
+    }
+
+    func makeUIView(context: Context) -> UICalendarView {
+        let view = UICalendarView()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "ru_RU")
+        calendar.firstWeekday = 2
+        view.calendar = calendar
+        view.locale = Locale(identifier: "ru_RU")
+        view.delegate = context.coordinator
+        let selection = UICalendarSelectionSingleDate(delegate: context.coordinator)
+        view.selectionBehavior = selection
+        let initial = calendar.dateComponents([.year, .month, .day], from: date)
+        view.setVisibleDateComponents(initial, animated: false)
+        selection.setSelected(initial, animated: false)
+        return view
+    }
+
+    func updateUIView(_ view: UICalendarView, context: Context) {
+        let coordinator = context.coordinator
+        let changed = coordinator.workoutDays.symmetricDifference(workoutDays)
+        coordinator.workoutDays = workoutDays
+        if !changed.isEmpty {
+            let dates = changed.compactMap { JournalDay.date(for: $0) }.map {
+                view.calendar.dateComponents([.year, .month, .day], from: $0)
+            }
+            view.reloadDecorations(forDateComponents: dates, animated: false)
+        }
+    }
+
+    final class Coordinator: NSObject, UICalendarViewDelegate, UICalendarSelectionSingleDateDelegate {
+        @Binding var date: Date
+        var workoutDays: Set<String>
+
+        init(date: Binding<Date>, workoutDays: Set<String>) {
+            _date = date
+            self.workoutDays = workoutDays
+        }
+
+        func dateSelection(_ selection: UICalendarSelectionSingleDate, canSelectDate components: DateComponents?) -> Bool {
+            components != nil
+        }
+
+        func dateSelection(_ selection: UICalendarSelectionSingleDate, didSelectDate components: DateComponents?) {
+            guard let components, let selected = Calendar(identifier: .gregorian).date(from: components) else { return }
+            date = selected
+        }
+
+        func calendarView(_ calendarView: UICalendarView,
+                          decorationFor components: DateComponents) -> UICalendarView.Decoration? {
+            guard let date = calendarView.calendar.date(from: components),
+                  workoutDays.contains(JournalDay.key(for: date)) else { return nil }
+            // Keep the dot green even when UIKit changes the selected cell's tint.
+            return .customView {
+                let dot = UIView(frame: CGRect(x: 0, y: 0, width: 7, height: 7))
+                dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+                dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+                dot.backgroundColor = .systemGreen
+                dot.layer.cornerRadius = 3.5
+                dot.layer.borderWidth = 1
+                dot.layer.borderColor = UIColor.black.withAlphaComponent(0.6).cgColor
+                return dot
+            }
         }
     }
 }

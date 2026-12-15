@@ -194,16 +194,24 @@ func reload(_ journal: JournalData) throws -> JournalData {
     return try JournalData.decodeJournal(Data(contentsOf: file))
 }
 
-timed.toggleWorkout(on: firstMassDay, manualWeight: 78, at: start)
+let beforeStart = timed
+precondition(timed.startWorkout(on: firstMassDay, manualWeight: 78, at: start))
+precondition(timed.isValidWorkoutUpdate(from: beforeStart))
+precondition(!timed.startWorkout(on: firstMassDay, manualWeight: 79, at: instant(0.01)))
+precondition(!timed.startWorkout(on: nextMassDay, manualWeight: 79, at: instant(0.02)))
+precondition(timed.currentWorkout?.startedAt == start && timed.currentWorkout?.runningSince == start)
 let sessionID = timed.activeWorkout!.id
 timed = try reload(timed)
 precondition(timed.activeWorkout?.elapsed(at: instant(130.5)) == 130.5)
-timed.toggleWorkout(on: nextMassDay, manualWeight: nil, at: instant(130.5))
+precondition(timed.setPaused(true, id: sessionID, at: instant(130.5)))
+precondition(!timed.setPaused(true, id: sessionID, at: instant(130.5 + 0.01)))
 timed = try reload(timed)
 precondition(timed.activeWorkout?.elapsed(at: instant(86400)) == 130.5)
-timed.toggleWorkout(on: nextMassDay, manualWeight: nil, at: instant(86400))
+precondition(timed.setPaused(false, id: sessionID, at: instant(86400)))
+precondition(!timed.setPaused(false, id: sessionID, at: instant(86400 + 0.01)))
 timed = try reload(timed)
-timed.toggleWorkout(on: nextMassDay, manualWeight: nil, at: instant(86500))
+precondition(timed.setPaused(true, id: sessionID, at: instant(86500)))
+precondition(!timed.setPaused(true, id: sessionID, at: instant(86500 + 0.01)))
 precondition(timed.finishWorkout(id: sessionID, manualWeight: 79, at: instant(86900)))
 timed = try reload(timed)
 precondition(!timed.finishWorkout(id: sessionID, manualWeight: nil, at: instant(86901)))
@@ -211,14 +219,16 @@ precondition(timed.activeWorkout == nil && timed.completedWorkouts?.count == 1)
 let result = timed.completedWorkouts![0]
 precondition(result.day == firstMassDay && result.duration == 230.5 && result.kilograms == 78)
 
-timed.toggleWorkout(on: firstMassDay, manualWeight: nil, at: instant(87000))
+precondition(!timed.startWorkout(on: firstMassDay, manualWeight: nil, at: instant(87000)))
+precondition(!timed.setPaused(false, id: sessionID, at: instant(87000)))
+precondition(timed.startWorkout(on: nextMassDay, manualWeight: nil, at: instant(87000)))
 precondition(!timed.finishWorkout(id: sessionID, manualWeight: nil, at: instant(87001)))
 let secondID = timed.activeWorkout!.id
 precondition(timed.finishWorkout(id: secondID, manualWeight: 80, at: instant(87010)))
 precondition(timed.completedWorkouts?.count == 2 && timed.completedWorkouts?.last?.duration == 10)
 precondition(timed.completedWorkouts?.last?.kilograms == 80)
 var historical = persistedWeights
-historical.toggleWorkout(on: healthMassDay, manualWeight: 80, at: start)
+precondition(historical.startWorkout(on: healthMassDay, manualWeight: 80, at: start))
 precondition(historical.activeWorkout?.kilograms == 89.4)
 
 // Generated with the encoder and exercise model at ed5658f.
@@ -236,7 +246,7 @@ let workoutKey = "2025-02-15"
 let anotherKey = "2025-02-01"
 var selection = JournalDay.date(for: workoutKey)!
 precondition(calendarJournal.completions(on: JournalDay.key(for: selection)).isEmpty)
-calendarJournal.toggleWorkout(on: JournalDay.key(for: selection), manualWeight: 78, at: start)
+precondition(calendarJournal.startWorkout(on: JournalDay.key(for: selection), manualWeight: 78, at: start))
 let workoutID = calendarJournal.activeWorkout!.id
 selection = JournalDay.date(for: anotherKey)!
 precondition(calendarJournal.activeWorkout?.day != JournalDay.key(for: selection))
@@ -245,7 +255,11 @@ precondition(calendarJournal.activeWorkout?.day == JournalDay.key(for: selection
 calendarJournal = try reload(calendarJournal)
 precondition(calendarJournal.activeWorkout?.startedAt == start)
 precondition(calendarJournal.activeWorkout?.elapsed(at: instant(3600)) == 3600)
+let beforeFinish = calendarJournal
 precondition(calendarJournal.finishWorkout(id: workoutID, manualWeight: nil, at: instant(4500)))
+precondition(calendarJournal.isValidWorkoutUpdate(from: beforeFinish))
+precondition(!beforeFinish.isValidWorkoutUpdate(from: calendarJournal))
+precondition(!calendarJournal.startWorkout(on: workoutKey, manualWeight: nil, at: instant(4500.01)))
 calendarJournal = try reload(calendarJournal)
 precondition(!calendarJournal.finishWorkout(id: workoutID, manualWeight: nil, at: instant(6000)))
 precondition(calendarJournal.completions(on: anotherKey).isEmpty)
@@ -255,11 +269,47 @@ precondition(reopened[0].endedAt == instant(4500) && reopened[0].startedAt == st
 precondition(reopened[0].duration == reopened[0].endedAt.timeIntervalSince(reopened[0].startedAt))
 precondition(reopened[0].status == .completed && reopened[0].summary == "Завершена · 1 ч 15 мин")
 precondition(ExerciseHistory(exercise: savedExercise, journal: calendarJournal).points.map(\.value) == [114, 140, 120.5])
-precondition(timed.completions(on: firstMassDay).map(\.summary) == ["Завершена · 3 мин", "Завершена · 10 с"])
+precondition(timed.firstCompletion(on: firstMassDay)?.summary == "Завершена · 3 мин")
+precondition(timed.firstCompletion(on: nextMassDay)?.summary == "Завершена · 10 с")
 
 // Build 2 stored timestamps and the effective duration but did not encode a status.
 var previousBuild = calendarJournal
 previousBuild.completedWorkouts?[0].status = nil
 let restoredBuild = try reload(previousBuild)
 precondition(restoredBuild.completions(on: workoutKey).first?.summary == "Завершена · 1 ч 15 мин")
-print("Journal, history and workout checks passed")
+// A legacy backup with two completions in reverse time order and a stale third session.
+let later = CompletedWorkout(id: UUID(), day: workoutKey, startedAt: instant(5000),
+                             endedAt: instant(5600), duration: 600, kilograms: 77)
+var duplicates = calendarJournal
+duplicates.completedWorkouts?.insert(later, at: 0)
+precondition(!duplicates.isValidWorkoutUpdate(from: calendarJournal))
+duplicates.activeWorkout = WorkoutSession(id: UUID(), day: workoutKey, startedAt: instant(6000),
+                                         kilograms: nil, runningSince: instant(6000))
+let imported = try reload(duplicates)
+precondition(imported.firstCompletion(on: workoutKey)?.id == workoutID)
+precondition(imported.currentWorkout == nil && !imported.canStart(on: workoutKey))
+var edited = imported
+precondition(!edited.finishWorkout(id: imported.activeWorkout!.id, manualWeight: nil, at: instant(7000)))
+precondition(!edited.startWorkout(on: workoutKey, manualWeight: nil, at: instant(7001)))
+edited.notes[workoutKey] = "Заметка"
+precondition(edited.isValidWorkoutUpdate(from: imported))
+edited = try reload(edited)
+precondition(edited.completedWorkouts == duplicates.completedWorkouts)
+precondition(edited.days[workoutKey]?.first?.sets.map(\.id) == savedExercise.sets.map(\.id))
+precondition(edited.firstCompletion(on: workoutKey)?.summary == "Завершена · 1 ч 15 мин")
+precondition(edited.startWorkout(on: anotherKey, manualWeight: nil, at: instant(8000)))
+precondition(edited.isValidWorkoutUpdate(from: imported))
+
+// Calendar decorations use full civil dates, independent of the current selection.
+var marked = calendarJournal
+marked.days["2025-02-02"] = []
+let timerOnly = "2025-02-18"
+precondition(marked.startWorkout(on: timerOnly, manualWeight: nil, at: start))
+precondition(marked.workoutDays.contains(timerOnly))
+precondition(marked.finishWorkout(id: marked.currentWorkout!.id, manualWeight: nil, at: instant(60)))
+marked = try reload(marked)
+precondition(marked.workoutDays == ["2025-01-05", "2025-02-01", "2025-02-15", "2025-02-18"])
+precondition(marked.workoutDays.contains(JournalDay.key(for: selection)))
+precondition(!marked.workoutDays.contains("2025-01-15") && !marked.workoutDays.contains("2025-02-05"))
+precondition(!marked.canStart(on: timerOnly) && marked.canStart(on: anotherKey))
+print("Journal, history, workout transitions and calendar checks passed")
