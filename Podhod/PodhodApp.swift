@@ -128,6 +128,20 @@ struct WorkoutBodyMass: Codable {
     }
 }
 
+enum JournalDay {
+    private static let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    static func key(for date: Date) -> String { formatter.string(from: date) }
+    static func date(for key: String) -> Date? { formatter.date(from: key) }
+}
+
 struct WorkoutSession: Codable, Identifiable {
     let id: UUID
     let day: String
@@ -148,6 +162,26 @@ struct CompletedWorkout: Codable, Identifiable {
     let endedAt: Date
     let duration: TimeInterval
     let kilograms: Double?
+
+    // Build 2 already recorded the end time, but had no explicit status field.
+    enum Status: String, Codable { case completed }
+    var status: Status? = .completed
+
+    var summary: String {
+        let seconds = Int(duration)
+        let minutes = seconds / 60
+        let time: String
+        if minutes >= 60 {
+            time = minutes % 60 == 0 ? "\(minutes / 60) ч" : "\(minutes / 60) ч \(minutes % 60) мин"
+        } else if minutes > 0 {
+            time = "\(minutes) мин"
+        } else {
+            time = "\(seconds) с"
+        }
+        switch status ?? .completed {
+        case .completed: return "Завершена · \(time)"
+        }
+    }
 }
 
 struct JournalData: Codable {
@@ -163,6 +197,10 @@ struct JournalData: Codable {
         let decoder = JSONDecoder()
         if let journal = try? decoder.decode(Self.self, from: data) { return journal }
         return try JournalData(days: decoder.decode([String: [Exercise]].self, from: data))
+    }
+
+    func completions(on day: String) -> [CompletedWorkout] {
+        completedWorkouts?.filter { $0.day == day } ?? []
     }
 
     mutating func toggleWorkout(on day: String, manualWeight: Double?, at now: Date) {
@@ -260,11 +298,6 @@ struct ExerciseHistory {
         let bodyweight = exercise.bodyweight == true
         self.bodyweight = bodyweight
         let nameKey = exercise.nameKey
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "yyyy-MM-dd"
-
         days = journal.days.keys.sorted().compactMap { key in
             let sets = journal.days[key, default: []].filter {
                 $0.nameKey == nameKey && ($0.bodyweight == true) == bodyweight
@@ -272,7 +305,7 @@ struct ExerciseHistory {
                 !$0.reps.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                 (!bodyweight && !$0.weight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            guard !sets.isEmpty, let date = formatter.date(from: key) else { return nil }
+            guard !sets.isEmpty, let date = JournalDay.date(for: key) else { return nil }
             return Day(date: date, sets: sets, bodyMass: bodyweight ? journal.bodyMass(on: key) : nil)
         }
 
@@ -338,7 +371,7 @@ struct PodhodApp: App {
 
 struct JournalView: View {
     private enum Sheet: String, Identifiable {
-        case calendar, exercise, templates, newTemplate, note, history, settings
+        case calendar, exercise, templates, newTemplate, note, settings
         var id: String { rawValue }
     }
 
@@ -359,7 +392,7 @@ struct JournalView: View {
     @State private var name = ""
     @State private var journal = JournalData()
     @State private var templateName = ""
-    @State private var activeExercise: Exercise?
+    @State private var historyExercise: Exercise?
     @State private var undo: DeletedDay?
     @State private var undoTimer: Task<Void, Never>?
     @State private var file: JournalFile?
@@ -385,8 +418,7 @@ struct JournalView: View {
     private let panel = Color(red: 0.13, green: 0.14, blue: 0.12)
 
     private var dayKey: String {
-        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        JournalDay.key(for: date)
     }
 
     private var exercises: [Exercise] {
@@ -448,6 +480,14 @@ struct JournalView: View {
         }) { item in
             sheetContent(item)
         }
+        .sheet(item: $historyExercise) { exercise in
+            NavigationStack {
+                ExerciseHistoryView(history: ExerciseHistory(exercise: exercise, journal: journal), accent: accent)
+                    .navigationTitle(exercise.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Готово") { historyExercise = nil } }
+            }
+        }
         .task { load() }
         .fileExporter(isPresented: $exporting, document: file, contentType: .json, defaultFilename: filename) {
             if case .failure = $0 { storageError = "Не удалось экспортировать файл." }
@@ -479,18 +519,9 @@ struct JournalView: View {
     private var workoutActions: some View {
         GeometryReader { geometry in
             HStack(spacing: 10) {
-                WorkoutControl(session: journal.activeWorkout) {
-                    var updated = journal
-                    updated.toggleWorkout(on: dayKey, manualWeight: bodyMassSettings.manualWeight, at: Date())
-                    save(updated)
-                } finish: { id in
-                    var updated = journal
-                    guard updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
-                          save(updated) else { return }
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                }
-                .tint(accent)
-                .frame(width: (geometry.size.width - 10) * 0.56)
+                workoutAction
+                    .tint(accent)
+                    .frame(width: (geometry.size.width - 10) * 0.56)
                 addExerciseButton
             }
             .font(.subheadline.weight(.semibold))
@@ -502,6 +533,33 @@ struct JournalView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(usesFloatingWorkoutControls ? Color.clear : background)
+    }
+
+    @ViewBuilder private var workoutAction: some View {
+        if let session = journal.activeWorkout, session.day != dayKey,
+           let activeDate = JournalDay.date(for: session.day) {
+            Button {
+                date = activeDate
+            } label: {
+                Label("К тренировке · \(activeDate.formatted(.dateTime.day().month(.twoDigits)))",
+                      systemImage: "timer")
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+        } else {
+            WorkoutControl(session: journal.activeWorkout) {
+                var updated = journal
+                updated.toggleWorkout(on: dayKey, manualWeight: bodyMassSettings.manualWeight, at: Date())
+                save(updated)
+            } finish: { id in
+                var updated = journal
+                guard updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
+                      save(updated) else { return }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            }
+        }
     }
 
     @ViewBuilder private var addExerciseButton: some View {
@@ -560,6 +618,11 @@ struct JournalView: View {
 
     private var workoutEntries: some View {
         VStack(alignment: .leading, spacing: 22) {
+            ForEach(journal.completions(on: dayKey)) { workout in
+                Text(workout.summary)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(accent)
+            }
             if exercises.isEmpty, previousDay != nil {
                 Button {
                     if let previousDay, let previous = journal.days[previousDay] {
@@ -636,8 +699,6 @@ struct JournalView: View {
                     _ = save(updated)
                 })).padding()
             }
-        case .history:
-            if let activeExercise { history(activeExercise) }
         case .settings:
             sheetPage("Настройки") {
                 List {
@@ -732,6 +793,7 @@ struct JournalView: View {
         var exercises: [Exercise]
         var note: String?
         var bodyMass: WorkoutBodyMass?
+        var completions: [CompletedWorkout]
     }
 
     private var dayMenu: some View {
@@ -750,7 +812,8 @@ struct JournalView: View {
             Button(role: .destructive, action: deleteDay) {
                 Label("Удалить тренировку", systemImage: "trash")
             }
-            .disabled(exercises.isEmpty && journal.notes[dayKey] == nil)
+            .disabled(journal.activeWorkout?.day == dayKey ||
+                      (exercises.isEmpty && journal.notes[dayKey] == nil && journal.completions(on: dayKey).isEmpty))
         } label: {
             workoutControlIcon("ellipsis")
         }
@@ -869,8 +932,9 @@ struct JournalView: View {
         let key = dayKey
         finishEditing()
         let deleted = DeletedDay(key: key, exercises: exercises, note: journal.notes[key],
-                                 bodyMass: journal.bodyMassByDay?[key])
+                                 bodyMass: journal.bodyMassByDay?[key], completions: journal.completions(on: key))
         var updated = journal
+        updated.completedWorkouts?.removeAll { $0.day == key }
         updated.days[key] = nil
         updated.notes[key] = nil
         updated.bodyMassByDay?[key] = nil
@@ -885,7 +949,11 @@ struct JournalView: View {
 
     private func restore(_ deleted: DeletedDay) {
         var updated = journal
-        updated.days[deleted.key] = deleted.exercises + (updated.days[deleted.key] ?? [])
+        let exercises = deleted.exercises + (updated.days[deleted.key] ?? [])
+        if !exercises.isEmpty { updated.days[deleted.key] = exercises }
+        if !deleted.completions.isEmpty {
+            updated.completedWorkouts = (updated.completedWorkouts ?? []) + deleted.completions
+        }
         if let snapshot = deleted.bodyMass {
             if updated.bodyMassByDay == nil { updated.bodyMassByDay = [:] }
             updated.bodyMassByDay?[deleted.key] = snapshot
@@ -894,12 +962,6 @@ struct JournalView: View {
             updated.notes[deleted.key] = [note, updated.notes[deleted.key]].compactMap { $0 }.joined(separator: "\n")
         }
         if save(updated) { undoTimer?.cancel(); undo = nil }
-    }
-
-    private func history(_ exercise: Exercise) -> some View {
-        sheetPage(exercise.name) {
-            ExerciseHistoryView(history: ExerciseHistory(exercise: exercise, journal: journal), accent: accent)
-        }
     }
 
     private func moveExercise(_ id: UUID, on key: String, by offset: Int) {
@@ -1015,10 +1077,9 @@ struct JournalView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(isCollapsed ? "Развернуть упражнение" : "Свернуть упражнение")
                 Menu {
-                    Button("История") {
+                    Button("История", systemImage: "chart.xyaxis.line") {
                         finishEditing()
-                        activeExercise = journal.days[key]?.first { $0.id == exercise.id }
-                        if activeExercise != nil { sheet = .history }
+                        historyExercise = journal.days[key]?.first { $0.id == exercise.id }
                     }
                     Button("Выше") { moveExercise(exercise.id, on: key, by: -1) }
                     Button("Ниже") { moveExercise(exercise.id, on: key, by: 1) }
@@ -1029,7 +1090,6 @@ struct JournalView: View {
                         nameDrafts.removeValue(forKey: nameField)
                         if focusedField?.exerciseID == exercise.id { focusedField = nil }
                         if pendingFocus?.exerciseID == exercise.id { pendingFocus = nil }
-                        if activeExercise?.id == exercise.id { activeExercise = nil }
                     }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 44, height: 44)
@@ -1178,6 +1238,9 @@ struct JournalView: View {
         do {
             let data = try Data(contentsOf: storageURL)
             journal = try JournalData.decodeJournal(data)
+            if let session = journal.activeWorkout, let activeDate = JournalDay.date(for: session.day) {
+                date = activeDate
+            }
             storageReady = true
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             storageReady = true

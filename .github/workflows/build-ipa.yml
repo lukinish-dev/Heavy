@@ -27,19 +27,25 @@ jobs:
             -configuration Release -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$PWD/build" build
       - name: Package unsigned IPA
+        id: package
         run: |
           set -euo pipefail
           test -f build/Podhod.app/Info.plist
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Podhod.app/Info.plist)" = "0.1"
-          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/Podhod.app/Info.plist)" = "2"
           if /usr/libexec/PlistBuddy -c "Print :NSHealthShareUsageDescription" build/Podhod.app/Info.plist; then exit 1; fi
           test -x build/Podhod.app/Podhod
           mkdir -p Payload
           ditto build/Podhod.app Payload/Podhod.app
           ditto -c -k --keepParent Payload Podhod.ipa
           unzip -t Podhod.ipa
+          unzip -p Podhod.ipa Payload/Podhod.app/Info.plist > build/packaged.plist
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/packaged.plist)"
+          build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/packaged.plist)"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ && "$build" =~ ^[0-9]+(\.[0-9]+)*$ ]]
+          ipa="Podhod-${version}-build-${build}.ipa"
+          mv Podhod.ipa "$ipa"
+          echo "ipa=$ipa" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: Podhod-iPhone
-          path: Podhod.ipa
+          path: ${{ steps.package.outputs.ipa }}
           if-no-files-found: error

@@ -220,4 +220,46 @@ precondition(timed.completedWorkouts?.last?.kilograms == 80)
 var historical = persistedWeights
 historical.toggleWorkout(on: healthMassDay, manualWeight: 80, at: start)
 precondition(historical.activeWorkout?.kilograms == 89.4)
-print("Journal and workout checks passed")
+
+// Generated with the encoder and exercise model at ed5658f.
+let historyFile = URL(fileURLWithPath: "Tests/Fixtures/history-ed5658f.json")
+let savedJournal = try JournalData.decodeJournal(Data(contentsOf: historyFile))
+let savedExercise = savedJournal.days["2025-02-15"]!.first!
+let savedHistory = ExerciseHistory(exercise: savedExercise, journal: savedJournal)
+precondition(savedHistory.points.map(\.value) == [114, 140, 120.5])
+precondition(savedHistory.record?.source.reps == "12" && savedHistory.latest?.value == 120.5)
+precondition(savedHistory.days[1].sets.count == 2)
+
+// Select a saved day, leave it, come back, restart, finish and reopen the same day.
+var calendarJournal = savedJournal
+let workoutKey = "2025-02-15"
+let anotherKey = "2025-02-01"
+var selection = JournalDay.date(for: workoutKey)!
+precondition(calendarJournal.completions(on: JournalDay.key(for: selection)).isEmpty)
+calendarJournal.toggleWorkout(on: JournalDay.key(for: selection), manualWeight: 78, at: start)
+let workoutID = calendarJournal.activeWorkout!.id
+selection = JournalDay.date(for: anotherKey)!
+precondition(calendarJournal.activeWorkout?.day != JournalDay.key(for: selection))
+selection = JournalDay.date(for: workoutKey)!
+precondition(calendarJournal.activeWorkout?.day == JournalDay.key(for: selection))
+calendarJournal = try reload(calendarJournal)
+precondition(calendarJournal.activeWorkout?.startedAt == start)
+precondition(calendarJournal.activeWorkout?.elapsed(at: instant(3600)) == 3600)
+precondition(calendarJournal.finishWorkout(id: workoutID, manualWeight: nil, at: instant(4500)))
+calendarJournal = try reload(calendarJournal)
+precondition(!calendarJournal.finishWorkout(id: workoutID, manualWeight: nil, at: instant(6000)))
+precondition(calendarJournal.completions(on: anotherKey).isEmpty)
+let reopened = calendarJournal.completions(on: JournalDay.key(for: selection))
+precondition(reopened.count == 1 && reopened[0].id == workoutID)
+precondition(reopened[0].endedAt == instant(4500) && reopened[0].startedAt == start)
+precondition(reopened[0].duration == reopened[0].endedAt.timeIntervalSince(reopened[0].startedAt))
+precondition(reopened[0].status == .completed && reopened[0].summary == "Завершена · 1 ч 15 мин")
+precondition(ExerciseHistory(exercise: savedExercise, journal: calendarJournal).points.map(\.value) == [114, 140, 120.5])
+precondition(timed.completions(on: firstMassDay).map(\.summary) == ["Завершена · 3 мин", "Завершена · 10 с"])
+
+// Build 2 stored timestamps and the effective duration but did not encode a status.
+var previousBuild = calendarJournal
+previousBuild.completedWorkouts?[0].status = nil
+let restoredBuild = try reload(previousBuild)
+precondition(restoredBuild.completions(on: workoutKey).first?.summary == "Завершена · 1 ч 15 мин")
+print("Journal, history and workout checks passed")
