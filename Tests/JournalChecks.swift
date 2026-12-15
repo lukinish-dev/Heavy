@@ -267,16 +267,16 @@ let reopened = calendarJournal.completions(on: JournalDay.key(for: selection))
 precondition(reopened.count == 1 && reopened[0].id == workoutID)
 precondition(reopened[0].endedAt == instant(4500) && reopened[0].startedAt == start)
 precondition(reopened[0].duration == reopened[0].endedAt.timeIntervalSince(reopened[0].startedAt))
-precondition(reopened[0].status == .completed && reopened[0].summary == "Завершена · 1 ч 15 мин")
+precondition(reopened[0].status == .completed && reopened[0].durationText == "1 ч 15 мин")
 precondition(ExerciseHistory(exercise: savedExercise, journal: calendarJournal).points.map(\.value) == [114, 140, 120.5])
-precondition(timed.firstCompletion(on: firstMassDay)?.summary == "Завершена · 3 мин")
-precondition(timed.firstCompletion(on: nextMassDay)?.summary == "Завершена · 10 с")
+precondition(timed.firstCompletion(on: firstMassDay)?.durationText == "3 мин")
+precondition(timed.firstCompletion(on: nextMassDay)?.durationText == "10 с")
 
 // Build 2 stored timestamps and the effective duration but did not encode a status.
 var previousBuild = calendarJournal
 previousBuild.completedWorkouts?[0].status = nil
 let restoredBuild = try reload(previousBuild)
-precondition(restoredBuild.completions(on: workoutKey).first?.summary == "Завершена · 1 ч 15 мин")
+precondition(restoredBuild.completions(on: workoutKey).first?.durationText == "1 ч 15 мин")
 // A legacy backup with two completions in reverse time order and a stale third session.
 let later = CompletedWorkout(id: UUID(), day: workoutKey, startedAt: instant(5000),
                              endedAt: instant(5600), duration: 600, kilograms: 77)
@@ -296,7 +296,7 @@ precondition(edited.isValidWorkoutUpdate(from: imported))
 edited = try reload(edited)
 precondition(edited.completedWorkouts == duplicates.completedWorkouts)
 precondition(edited.days[workoutKey]?.first?.sets.map(\.id) == savedExercise.sets.map(\.id))
-precondition(edited.firstCompletion(on: workoutKey)?.summary == "Завершена · 1 ч 15 мин")
+precondition(edited.firstCompletion(on: workoutKey)?.durationText == "1 ч 15 мин")
 precondition(edited.startWorkout(on: anotherKey, manualWeight: nil, at: instant(8000)))
 precondition(edited.isValidWorkoutUpdate(from: imported))
 
@@ -312,4 +312,72 @@ precondition(marked.workoutDays == ["2025-01-05", "2025-02-01", "2025-02-15", "2
 precondition(marked.workoutDays.contains(JournalDay.key(for: selection)))
 precondition(!marked.workoutDays.contains("2025-01-15") && !marked.workoutDays.contains("2025-02-05"))
 precondition(!marked.canStart(on: timerOnly) && marked.canStart(on: anotherKey))
-print("Journal, history, workout transitions and calendar checks passed")
+
+// A completed day always opens collapsed, without changing manual choices on other days.
+var cardJournal = beforeFinish
+cardJournal.days[workoutKey]?.append(Exercise(name: "Тяга", sets: [eighty]))
+let cards = cardJournal.days[workoutKey]!
+var cardState = ExerciseCardCollapseState()
+cardState.toggle(savedExercise.id, on: anotherKey)
+cardState.openWorkout(on: workoutKey, in: cardJournal)
+precondition(cards.allSatisfy { !cardState.isCollapsed($0.id, on: workoutKey) })
+precondition(cardJournal.finishWorkout(id: workoutID, manualWeight: 78, at: instant(4500)))
+cardState.openWorkout(on: workoutKey, in: cardJournal)
+precondition(cards.allSatisfy { cardState.isCollapsed($0.id, on: workoutKey) })
+cardState.toggle(cards[0].id, on: workoutKey)
+precondition(!cardState.isCollapsed(cards[0].id, on: workoutKey))
+precondition(cardState.isCollapsed(cards[1].id, on: workoutKey))
+cardState.openWorkout(on: anotherKey, in: cardJournal)
+precondition(cardState.isCollapsed(savedExercise.id, on: anotherKey))
+cardState.openWorkout(on: workoutKey, in: cardJournal)
+precondition(cards.allSatisfy { cardState.isCollapsed($0.id, on: workoutKey) })
+
+func localTime(_ hour: Int, _ minute: Int, nextDay: Bool = false) -> Date {
+    Calendar(identifier: .gregorian).date(from: DateComponents(
+        year: 2025, month: 2, day: nextDay ? 16 : 15, hour: hour, minute: minute))!
+}
+
+let originalResult = calendarJournal.firstCompletion(on: workoutKey)!
+let evening = localTime(18, 20)
+let eveningEnd = localTime(19, 35)
+var correction = calendarJournal
+precondition(!correction.editTime(of: originalResult, start: evening, end: evening))
+precondition(!correction.editTime(of: originalResult, start: evening, end: evening.addingTimeInterval(30)))
+precondition(!correction.editTime(of: originalResult, start: eveningEnd, end: evening))
+precondition(correction.completedWorkouts == calendarJournal.completedWorkouts)
+precondition(correction.editTime(of: originalResult, start: evening, end: eveningEnd))
+precondition(correction.isValidWorkoutUpdate(from: calendarJournal))
+correction = try reload(correction)
+let corrected = correction.firstCompletion(on: workoutKey)!
+precondition(corrected.intervalText == "18:20–19:35" && corrected.durationText == "1 ч 15 мин")
+precondition(corrected.startedAt == evening && corrected.endedAt == eveningEnd)
+precondition(corrected.retimed(start: localTime(18, 10), end: eveningEnd)?.duration == 5100)
+precondition(corrected.retimed(start: evening, end: localTime(19, 20))?.duration == 3600)
+precondition(corrected.id == workoutID && corrected.kilograms == originalResult.kilograms)
+precondition(corrected.status == .completed && !correction.canStart(on: workoutKey))
+precondition(!correction.startWorkout(on: workoutKey, manualWeight: nil, at: eveningEnd))
+precondition(!correction.editTime(of: originalResult, start: evening, end: eveningEnd))
+
+let midnightEnd = localTime(0, 25, nextDay: true)
+let beforeMidnightEdit = correction
+precondition(correction.editTime(of: corrected, start: localTime(23, 45), end: midnightEnd))
+precondition(correction.isValidWorkoutUpdate(from: beforeMidnightEdit))
+correction = try reload(correction)
+let overnight = correction.firstCompletion(on: workoutKey)!
+precondition(overnight.intervalText == "23:45–00:25 (на следующий день)")
+precondition(overnight.durationText == "40 мин" && overnight.duration == 2400)
+precondition(!correction.workoutDays.contains("2025-02-16") && !correction.canStart(on: workoutKey))
+
+// Editing past a later legacy duplicate must not cause that duplicate to take over.
+var fixedDuplicate = imported
+precondition(!fixedDuplicate.editTime(of: later, start: evening, end: eveningEnd))
+precondition(fixedDuplicate.editTime(of: originalResult, start: evening, end: eveningEnd))
+precondition(fixedDuplicate.isValidWorkoutUpdate(from: imported))
+fixedDuplicate = try reload(fixedDuplicate)
+precondition(fixedDuplicate.firstCompletion(on: workoutKey) == corrected)
+precondition(fixedDuplicate.completedWorkouts?.first == later)
+precondition(fixedDuplicate.days[workoutKey]?.first?.sets.map(\.id) == savedExercise.sets.map(\.id))
+var invalidEdit = fixedDuplicate
+invalidEdit.completedWorkouts?[0].status = nil
+precondition(!invalidEdit.isValidWorkoutUpdate(from: imported))
+print("Journal, history, workout transitions, calendar, cards and time edits passed")

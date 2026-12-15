@@ -142,7 +142,7 @@ enum JournalDay {
     static func date(for key: String) -> Date? { formatter.date(from: key) }
 }
 
-struct WorkoutSession: Codable, Identifiable {
+struct WorkoutSession: Codable, Identifiable, Equatable {
     let id: UUID
     let day: String
     let startedAt: Date
@@ -167,20 +167,43 @@ struct CompletedWorkout: Codable, Identifiable, Equatable {
     enum Status: String, Codable { case completed }
     var status: Status? = .completed
 
-    var summary: String {
+    // Keep the originally selected result stable in journals with duplicate finishes.
+    var originalEndedAt: Date?
+
+    var intervalText: String {
+        let calendar = Calendar.autoupdatingCurrent
+        func clock(_ date: Date) -> String {
+            String(format: "%02d:%02d", calendar.component(.hour, from: date),
+                   calendar.component(.minute, from: date))
+        }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: startedAt),
+                                            to: calendar.startOfDay(for: endedAt)).day ?? 0
+        let interval = "\(clock(startedAt))–\(clock(endedAt))"
+        if days == 1 { return interval + " (на следующий день)" }
+        if days > 1 { return interval + " (+\(days) дн.)" }
+        return interval
+    }
+
+    var durationText: String {
         let seconds = Int(duration)
         let minutes = seconds / 60
-        let time: String
         if minutes >= 60 {
-            time = minutes % 60 == 0 ? "\(minutes / 60) ч" : "\(minutes / 60) ч \(minutes % 60) мин"
-        } else if minutes > 0 {
-            time = "\(minutes) мин"
-        } else {
-            time = "\(seconds) с"
+            return minutes % 60 == 0 ? "\(minutes / 60) ч" : "\(minutes / 60) ч \(minutes % 60) мин"
         }
-        switch status ?? .completed {
-        case .completed: return "Завершена · \(time)"
-        }
+        return minutes > 0 ? "\(minutes) мин" : "\(seconds) с"
+    }
+
+    func retimed(start: Date, end: Date) -> CompletedWorkout? {
+        // The pickers show minutes. Hidden seconds must not make identical times valid.
+        let calendar = Calendar.autoupdatingCurrent
+        guard let start = calendar.dateInterval(of: .minute, for: start)?.start,
+              let end = calendar.dateInterval(of: .minute, for: end)?.start,
+              end > start else { return nil }
+        if calendar.isDate(start, equalTo: startedAt, toGranularity: .minute),
+           calendar.isDate(end, equalTo: endedAt, toGranularity: .minute) { return self }
+        return CompletedWorkout(id: id, day: day, startedAt: start, endedAt: end,
+                                duration: end.timeIntervalSince(start), kilograms: kilograms,
+                                originalEndedAt: originalEndedAt ?? endedAt)
     }
 }
 
@@ -205,7 +228,7 @@ struct JournalData: Codable {
 
     // A day is one workout. Older journals may contain multiple results in any order.
     func firstCompletion(on day: String) -> CompletedWorkout? {
-        completions(on: day).min { $0.endedAt < $1.endedAt }
+        completions(on: day).min { ($0.originalEndedAt ?? $0.endedAt) < ($1.originalEndedAt ?? $1.endedAt) }
     }
 
     // Build 3 could leave a second timer running for an already completed day.
@@ -253,12 +276,27 @@ struct JournalData: Codable {
         return true
     }
 
-    // Ordinary saves can append only the result of the previously active session.
+    mutating func editTime(of workout: CompletedWorkout, start: Date, end: Date) -> Bool {
+        guard firstCompletion(on: workout.day) == workout,
+              let index = completedWorkouts?.firstIndex(of: workout),
+              let changed = workout.retimed(start: start, end: end), changed != workout else { return false }
+        completedWorkouts?[index] = changed
+        return true
+    }
+
+    // Only the active session can finish. A correction can change one visible result.
     // Backups and day deletion/undo move whole records, including legacy duplicates.
     func isValidWorkoutUpdate(from previous: JournalData) -> Bool {
         let before = previous.completedWorkouts ?? []
         let after = completedWorkouts ?? []
         if before != after {
+            if before.count == after.count {
+                guard activeWorkout == previous.activeWorkout,
+                      let index = before.indices.first(where: { before[$0] != after[$0] }) else { return false }
+                var expected = previous
+                return expected.editTime(of: before[index], start: after[index].startedAt, end: after[index].endedAt)
+                    && expected.completedWorkouts == completedWorkouts
+            }
             guard let session = previous.currentWorkout, activeWorkout == nil,
                   after.count == before.count + 1, after.starts(with: before),
                   let result = after.last else { return false }
@@ -383,6 +421,11 @@ struct ExerciseHistory {
 struct ExerciseCardCollapseState {
     private var collapsedByDay: [String: Set<UUID>] = [:]
 
+    mutating func openWorkout(on day: String, in journal: JournalData) {
+        guard journal.firstCompletion(on: day) != nil else { return }
+        collapsedByDay[day] = Set(journal.days[day, default: []].map(\.id))
+    }
+
     func isCollapsed(_ id: UUID, on day: String) -> Bool {
         collapsedByDay[day]?.contains(id) == true
     }
@@ -417,7 +460,7 @@ struct PodhodApp: App {
 
 struct JournalView: View {
     private enum Sheet: String, Identifiable {
-        case calendar, exercise, templates, newTemplate, note, settings
+        case calendar, exercise, templates, newTemplate, note, settings, editTime
         var id: String { rawValue }
     }
 
@@ -518,6 +561,9 @@ struct JournalView: View {
         .onChange(of: dayKey) {
             focusedField = nil
             pendingFocus = nil
+        }
+        .onChange(of: journal.firstCompletion(on: dayKey)?.id, initial: true) {
+            exerciseCardCollapse.openWorkout(on: dayKey, in: journal)
         }
         .sheet(item: $sheet, onDismiss: {
             let action = afterSheetDismiss
@@ -679,9 +725,16 @@ struct JournalView: View {
     private var workoutEntries: some View {
         VStack(alignment: .leading, spacing: 22) {
             if let workout = journal.firstCompletion(on: dayKey) {
-                Text(workout.summary)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Завершена")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(accent)
+                    Text("Длительность · \(workout.durationText)")
+                    Text(workout.intervalText)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline.monospacedDigit())
+                .accessibilityElement(children: .combine)
             }
             if exercises.isEmpty, previousDay != nil {
                 Button {
@@ -727,12 +780,21 @@ struct JournalView: View {
         switch item {
         case .calendar:
             WorkoutCalendar(date: $date, workoutDays: journal.workoutDays)
+                .onDisappear { exerciseCardCollapse.openWorkout(on: dayKey, in: journal) }
                 .padding(.horizontal, 16)
                 .safeAreaInset(edge: .bottom) {
                     Button("Готово") { sheet = nil }
                         .padding()
                 }
                 .presentationDetents([.height(460), .large])
+        case .editTime:
+            if let workout = journal.firstCompletion(on: dayKey) {
+                WorkoutTimeEditor(workout: workout) { start, end in
+                    var updated = journal
+                    return updated.editTime(of: workout, start: start, end: end)
+                        && save(updated, reportError: false)
+                }
+            }
         case .exercise:
             ExerciseEntry(name: $name, accent: accent) { muscle, bodyweight in
                 let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -857,6 +919,12 @@ struct JournalView: View {
 
     private var dayMenu: some View {
         Menu {
+            if journal.firstCompletion(on: dayKey) != nil {
+                Button("Изменить время", systemImage: "clock") {
+                    finishEditing()
+                    sheet = .editTime
+                }
+            }
             Button("Добавить упражнения из шаблона", systemImage: "bookmark") {
                 finishEditing()
                 templateError = nil
@@ -1697,6 +1765,62 @@ struct ExerciseEntry: View {
         .overlay {
             MuscleGroupMenuButton(selection: $muscle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct WorkoutTimeEditor: View {
+    let workout: CompletedWorkout
+    let save: (Date, Date) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var start: Date
+    @State private var end: Date
+    @State private var saveFailed = false
+
+    init(workout: CompletedWorkout, save: @escaping (Date, Date) -> Bool) {
+        self.workout = workout
+        self.save = save
+        _start = State(initialValue: workout.startedAt)
+        _end = State(initialValue: workout.endedAt)
+    }
+
+    var body: some View {
+        let unchanged = start == workout.startedAt && end == workout.endedAt
+        let preview = unchanged ? workout : workout.retimed(start: start, end: end)
+        NavigationStack {
+            Form {
+                Section {
+                    DatePicker("Начало", selection: $start, displayedComponents: [.date, .hourAndMinute])
+                    DatePicker("Окончание", selection: $end, displayedComponents: [.date, .hourAndMinute])
+                    if let preview {
+                        LabeledContent("Длительность", value: preview.durationText)
+                            .monospacedDigit()
+                    } else {
+                        Text("Окончание должно быть позже начала. Если тренировка закончилась после полуночи, выберите следующий день.")
+                            .foregroundStyle(.red)
+                    }
+                } footer: {
+                    if workout.endedAt.timeIntervalSince(workout.startedAt) - workout.duration > 0.5 {
+                        Text("После правки длительность равна всему указанному интервалу без вычета прежних пауз.")
+                    }
+                }
+            }
+            .navigationTitle("Изменить время")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить") {
+                        if save(start, end) { dismiss() } else { saveFailed = true }
+                    }
+                    .disabled(preview == nil || preview == workout)
+                }
+            }
+            .alert("Не удалось сохранить время", isPresented: $saveFailed) {
+                Button("OK") {}
+            }
         }
     }
 }
