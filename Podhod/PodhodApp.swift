@@ -2,7 +2,6 @@ import SwiftUI
 import Charts
 import UniformTypeIdentifiers
 import UIKit
-import HealthKit
 import Observation
 import Foundation
 
@@ -129,12 +128,65 @@ struct WorkoutBodyMass: Codable {
     }
 }
 
+struct WorkoutSession: Codable, Identifiable {
+    let id: UUID
+    let day: String
+    let startedAt: Date
+    let kilograms: Double?
+    var runningSince: Date?
+    var accumulated: TimeInterval = 0
+
+    func elapsed(at now: Date) -> TimeInterval {
+        accumulated + (runningSince.map { max(0, now.timeIntervalSince($0)) } ?? 0)
+    }
+}
+
+struct CompletedWorkout: Codable, Identifiable {
+    let id: UUID
+    let day: String
+    let startedAt: Date
+    let endedAt: Date
+    let duration: TimeInterval
+    let kilograms: Double?
+}
+
 struct JournalData: Codable {
     var days: [String: [Exercise]] = [:]
     var notes: [String: String] = [:]
     var templates: [TrainingTemplate] = []
     // Optional for backups and journals created before per-workout weight was added.
     var bodyMassByDay: [String: WorkoutBodyMass]?
+    var activeWorkout: WorkoutSession?
+    var completedWorkouts: [CompletedWorkout]?
+
+    static func decodeJournal(_ data: Data) throws -> JournalData {
+        let decoder = JSONDecoder()
+        if let journal = try? decoder.decode(Self.self, from: data) { return journal }
+        return try JournalData(days: decoder.decode([String: [Exercise]].self, from: data))
+    }
+
+    mutating func toggleWorkout(on day: String, manualWeight: Double?, at now: Date) {
+        if var session = activeWorkout {
+            session.accumulated = session.elapsed(at: now)
+            session.runningSince = session.runningSince == nil ? now : nil
+            activeWorkout = session
+        } else {
+            activeWorkout = WorkoutSession(id: UUID(), day: day, startedAt: now,
+                                           kilograms: bodyMass(on: day) ?? manualWeight, runningSince: now)
+        }
+    }
+
+    mutating func finishWorkout(id: UUID, manualWeight: Double?, at now: Date) -> Bool {
+        guard let session = activeWorkout, session.id == id,
+              completedWorkouts?.contains(where: { $0.id == id }) != true else { return false }
+        let result = CompletedWorkout(id: id, day: session.day, startedAt: session.startedAt,
+                                      endedAt: now, duration: session.elapsed(at: now),
+                                      kilograms: session.kilograms ?? bodyMass(on: session.day) ?? manualWeight)
+        if completedWorkouts == nil { completedWorkouts = [] }
+        completedWorkouts?.append(result)
+        activeWorkout = nil
+        return true
+    }
 
     func bodyMass(on day: String) -> Double? {
         bodyMassByDay?[day]?.kilograms
@@ -156,13 +208,6 @@ struct JournalData: Codable {
         if bodyMassByDay == nil { bodyMassByDay = [:] }
         bodyMassByDay?[day] = snapshot
         return snapshot.id
-    }
-
-    mutating func completeBodyMass(_ kilograms: Double, on day: String, captureID: UUID) -> Bool {
-        guard bodyMassByDay?[day]?.id == captureID, bodyMass(on: day) == nil,
-              kilograms.isFinite, kilograms > 0 else { return false }
-        bodyMassByDay?[day]?.kilograms = kilograms
-        return true
     }
 
     mutating func removeExercise(_ id: UUID, on day: String) {
@@ -335,7 +380,6 @@ struct JournalView: View {
     @State private var workoutViewportHeight: CGFloat = 0
     @State private var exerciseCardCollapse = ExerciseCardCollapseState()
     @State private var bodyMassSettings = BodyMassSettings()
-    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var focusedField: Field?
 
     private let accent = Color(red: 0.78, green: 0.92, blue: 0.53)
@@ -427,11 +471,6 @@ struct JournalView: View {
             sheetContent(item)
         }
         .task { load() }
-        .task(id: scenePhase) {
-            if scenePhase == .active, bodyMassSettings.source == .health {
-                await bodyMassSettings.refreshHealth()
-            }
-        }
         .fileExporter(isPresented: $exporting, document: file, contentType: .json, defaultFilename: filename) {
             if case .failure = $0 { storageError = "Не удалось экспортировать файл." }
         }
@@ -633,6 +672,17 @@ struct JournalView: View {
                 .accessibilityLabel("Подход")
                 .accessibilityAddTraits(.isHeader)
             Spacer()
+            WorkoutControl(session: journal.activeWorkout) {
+                var updated = journal
+                updated.toggleWorkout(on: dayKey, manualWeight: bodyMassSettings.manualWeight, at: Date())
+                save(updated)
+            } finish: { id in
+                var updated = journal
+                guard updated.finishWorkout(id: id, manualWeight: bodyMassSettings.manualWeight, at: Date()),
+                      save(updated) else { return }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            }
+            .disabled(!storageReady)
             Button { sheet = .settings } label: {
                 workoutControlIcon("gearshape")
             }
@@ -829,7 +879,7 @@ struct JournalView: View {
                 updated.templates.append(.init(name: template.name, exercises: template.exercises.map(\.templateCopy)))
                 _ = save(updated)
             } else {
-                pendingRestore = try decoder.decode(JournalData.self, from: data)
+                pendingRestore = try JournalData.decodeJournal(data)
                 confirmingRestore = true
             }
         } catch { storageError = "Не удалось импортировать файл." }
@@ -928,17 +978,8 @@ struct JournalView: View {
                   let setIndex = exercises[exerciseIndex].sets.firstIndex(where: { $0.id == set.id }) else { return }
             exercises[exerciseIndex].sets[setIndex][keyPath: field] = value
             updated.days[key] = exercises
-            let source = bodyMassSettings.source
-            let captureID = updated.captureBodyMass(on: key, comparedTo: journal,
-                                                     kilograms: source == .manual ? bodyMassSettings.manualWeight : nil)
-            guard save(updated), source == .health, let captureID else { return }
-            Task {
-                guard let kilograms = await bodyMassSettings.refreshHealth() else { return }
-                var latest = journal
-                if latest.completeBodyMass(kilograms, on: key, captureID: captureID) {
-                    save(latest)
-                }
-            }
+            _ = updated.captureBodyMass(on: key, comparedTo: journal, kilograms: bodyMassSettings.manualWeight)
+            save(updated)
         }
     }
 
@@ -1156,12 +1197,7 @@ struct JournalView: View {
         guard !storageReady else { return }
         do {
             let data = try Data(contentsOf: storageURL)
-            let decoder = JSONDecoder()
-            if let current = try? decoder.decode(JournalData.self, from: data) {
-                journal = current
-            } else {
-                journal.days = try decoder.decode([String: [Exercise]].self, from: data)
-            }
+            journal = try JournalData.decodeJournal(data)
             storageReady = true
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             storageReady = true
@@ -1199,58 +1235,18 @@ struct JournalView: View {
 
 @MainActor @Observable
 private final class BodyMassSettings {
-    enum Source: String, CaseIterable {
-        case manual, health
-
-        var title: String {
-            switch self {
-            case .manual: "Вручную"
-            case .health: "Из Apple Здоровья"
-            }
-        }
-    }
-
-    struct Measurement {
-        let kilograms: Double
-        let date: Date
-    }
-
-    enum HealthStatus {
-        case idle, loading, unavailable, noMeasurement, failed
-        case measurement(Measurement)
-    }
-
-    private let store = HKHealthStore()
     private let defaults: UserDefaults
-    private var refreshID = UUID()
-    private(set) var source: Source
     private(set) var manualWeight: Double?
-    private(set) var healthStatus: HealthStatus = .idle
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        source = defaults.string(forKey: "bodyMass.source").flatMap(Source.init(rawValue:)) ?? .manual
         let saved = defaults.double(forKey: "bodyMass.manualWeight")
         manualWeight = saved.isFinite && saved > 0 ? saved : nil
     }
 
     var summary: String {
-        switch source {
-        case .manual:
-            if let manualWeight { return "\(WorkoutBodyMass.display(manualWeight)) кг" }
-        case .health:
-            if case .measurement(let measurement) = healthStatus {
-                return "\(WorkoutBodyMass.display(measurement.kilograms)) кг"
-            }
-        }
+        if let manualWeight { return "\(WorkoutBodyMass.display(manualWeight)) кг" }
         return "Не указан"
-    }
-
-    func select(_ source: Source) {
-        self.source = source
-        defaults.set(source.rawValue, forKey: "bodyMass.source")
-        refreshID = UUID()
-        healthStatus = .idle
     }
 
     func setManualWeight(_ kilograms: Double?) {
@@ -1259,57 +1255,6 @@ private final class BodyMassSettings {
             defaults.set(kilograms, forKey: "bodyMass.manualWeight")
         } else {
             defaults.removeObject(forKey: "bodyMass.manualWeight")
-        }
-    }
-
-    func requestHealthAccess() async {
-        guard source == .health else { return }
-        guard HKHealthStore.isHealthDataAvailable(),
-              let type = HKObjectType.quantityType(forIdentifier: .bodyMass) else {
-            healthStatus = .unavailable
-            return
-        }
-        let requestID = UUID()
-        refreshID = requestID
-        healthStatus = .loading
-        do {
-            // HealthKit intentionally does not expose whether individual read permissions were granted.
-            try await store.requestAuthorization(toShare: [], read: [type])
-            if source == .health { await refreshHealth() }
-        } catch {
-            if refreshID == requestID, source == .health { healthStatus = .failed }
-        }
-    }
-
-    @discardableResult
-    func refreshHealth() async -> Double? {
-        let requestID = UUID()
-        refreshID = requestID
-        if source == .health { healthStatus = .loading }
-        let status = await readLatestHealthMass()
-        if !Task.isCancelled, refreshID == requestID, source == .health {
-            healthStatus = status
-        }
-        if case .measurement(let measurement) = status { return measurement.kilograms }
-        return nil
-    }
-
-    private func readLatestHealthMass() async -> HealthStatus {
-        guard HKHealthStore.isHealthDataAvailable(),
-              let type = HKObjectType.quantityType(forIdentifier: .bodyMass) else { return .unavailable }
-        let predicate = HKQuery.predicateForSamples(withStart: nil, end: Date(), options: .strictEndDate)
-        let query = HKSampleQueryDescriptor(
-            predicates: [.quantitySample(type: type, predicate: predicate)],
-            sortDescriptors: [SortDescriptor(\HKQuantitySample.endDate, order: .reverse)],
-            limit: 1
-        )
-        do {
-            guard let sample = try await query.result(for: store).first else { return .noMeasurement }
-            let kilograms = sample.quantity.doubleValue(for: .gramUnit(with: .kilo))
-            guard kilograms.isFinite, kilograms > 0 else { return .noMeasurement }
-            return .measurement(Measurement(kilograms: kilograms, date: sample.endDate))
-        } catch {
-            return .failed
         }
     }
 }
@@ -1325,93 +1270,33 @@ private struct BodyMassSettingsView: View {
 
     private var draftWeight: Double? { WorkoutBodyMass.parse(draft) }
 
-    private var isLoading: Bool {
-        if case .loading = settings.healthStatus { return true }
-        return false
-    }
-
     var body: some View {
         Form {
             Section("Текущий вес") {
                 LabeledContent("Вес тела", value: settings.summary)
-                LabeledContent("Источник", value: settings.source.title)
-                if settings.source == .health, case .measurement(let measurement) = settings.healthStatus {
-                    LabeledContent("Дата замера", value: measurement.date.formatted(
-                        .dateTime.day().month(.wide).year().locale(Locale(identifier: "ru_RU"))
-                    ))
-                }
             }
-            Section("Источник веса тела") {
-                Picker("Источник", selection: Binding(
-                    get: { settings.source },
-                    set: { source in
-                        settings.select(source)
-                        if source == .health { Task { await settings.requestHealthAccess() } }
-                    }
-                )) {
-                    ForEach(BodyMassSettings.Source.allCases, id: \.self) { source in
-                        Text(source.title).tag(source)
-                    }
-                }
-            }
-            if settings.source == .manual {
-                Section {
-                    TextField("Вес в кг, например 87,6", text: $draft)
-                        .keyboardType(.decimalPad)
-                        .accessibilityLabel("Вес тела в килограммах")
-                    Button("Сохранить вес", action: saveManualWeight)
-                        .disabled(draftWeight == nil)
-                    if settings.manualWeight != nil {
-                        Button("Очистить ручной вес", role: .destructive) {
-                            settings.setManualWeight(nil)
-                            draft = ""
-                        }
-                    }
-                } header: {
-                    Text("Ручной ввод")
-                } footer: {
-                    if !draft.isEmpty, draftWeight == nil {
-                        Text("Введите положительный вес. Можно использовать запятую или точку.")
+            Section {
+                TextField("Вес в кг, например 87,6", text: $draft)
+                    .keyboardType(.decimalPad)
+                    .accessibilityLabel("Вес тела в килограммах")
+                Button("Сохранить вес", action: saveManualWeight)
+                    .disabled(draftWeight == nil)
+                if settings.manualWeight != nil {
+                    Button("Очистить ручной вес", role: .destructive) {
+                        settings.setManualWeight(nil)
+                        draft = ""
                     }
                 }
-            } else {
-                Section("Apple Здоровье") {
-                    healthStatus
-                    Button("Запросить доступ к весу тела") {
-                        Task { await settings.requestHealthAccess() }
-                    }
-                    .disabled(isLoading)
-                    if case .measurement = settings.healthStatus {
-                        Button("Обновить замер") { Task { await settings.refreshHealth() } }
-                    } else {
-                        Button("Ввести вес вручную") { settings.select(.manual) }
-                    }
+            } header: {
+                Text("Ручной ввод")
+            } footer: {
+                if !draft.isEmpty, draftWeight == nil {
+                    Text("Введите положительный вес. Можно использовать запятую или точку.")
                 }
             }
         }
         .navigationTitle("Вес тела")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            if settings.source == .health { await settings.refreshHealth() }
-        }
-    }
-
-    @ViewBuilder private var healthStatus: some View {
-        switch settings.healthStatus {
-        case .idle, .loading:
-            ProgressView("Получение замера…")
-        case .unavailable:
-            Text("Чтение из «Здоровья» недоступно на этом устройстве. Укажите вес вручную.")
-                .foregroundStyle(.secondary)
-        case .noMeasurement:
-            Text("Нет доступного замера веса тела. Проверьте записи и разрешение на чтение в «Здоровье» или укажите вес вручную.")
-                .foregroundStyle(.secondary)
-        case .failed:
-            Text("Не удалось прочитать вес. Проверьте доступ в «Здоровье» или укажите вес вручную.")
-                .foregroundStyle(.secondary)
-        case .measurement:
-            EmptyView()
-        }
     }
 
     private func saveManualWeight() {
@@ -1704,6 +1589,70 @@ struct ExerciseEntry: View {
         .overlay {
             MuscleGroupMenuButton(selection: $muscle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct WorkoutControl: View {
+    let session: WorkoutSession?
+    let toggle: () -> Void
+    let finish: (UUID) -> Void
+    private let holdDuration = 1.0
+    @GestureState private var holding = false
+
+    private var running: Bool { session?.runningSince != nil }
+
+    var body: some View {
+        if let session {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let seconds = Int(session.elapsed(at: context.date))
+                Text(String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(running ? Color.primary : Color.secondary)
+                    .fixedSize()
+            }
+            button
+                .overlay {
+                    // One recognizer owns the touch through release, even after a successful hold.
+                    Circle()
+                        .trim(from: 0, to: holding ? 1 : 0)
+                        .stroke(Color.accentColor, lineWidth: 3)
+                        .rotationEffect(.degrees(-90))
+                        .animation(holding ? .linear(duration: holdDuration) : nil, value: holding)
+                        .contentShape(Circle())
+                        .gesture(
+                            LongPressGesture(minimumDuration: holdDuration)
+                                .updating($holding) { pressing, state, _ in state = pressing }
+                                .exclusively(before: TapGesture())
+                                .onEnded { result in
+                                    switch result {
+                                    case .first: finish(session.id)
+                                    case .second: toggle()
+                                    }
+                                }
+                        )
+                        .accessibilityHidden(true)
+                }
+                .accessibilityLabel(running ? "Приостановить тренировку" : "Продолжить тренировку")
+                .accessibilityHint("Удерживайте, чтобы завершить и сохранить тренировку")
+                .accessibilityAction(named: "Завершить тренировку") { finish(session.id) }
+        } else {
+            button.accessibilityLabel("Начать тренировку")
+        }
+    }
+
+    @ViewBuilder private var button: some View {
+        let control = Button(action: toggle) {
+            Image(systemName: running ? "pause.fill" : "play.fill")
+                .font(.body.weight(.semibold))
+                .frame(width: 22, height: 22)
+        }
+        .controlSize(.large)
+        .buttonBorderShape(.circle)
+        if #available(iOS 26.0, *) {
+            control.buttonStyle(.glass)
+        } else {
+            control.buttonStyle(.bordered)
         }
     }
 }

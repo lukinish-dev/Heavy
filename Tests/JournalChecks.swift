@@ -162,10 +162,7 @@ precondition(weightJournal.captureBodyMass(on: nextMassDay, comparedTo: beforeSe
 
 beforeSet = weightJournal
 weightJournal.days[healthMassDay] = [pullUp]
-let capture = weightJournal.captureBodyMass(on: healthMassDay, comparedTo: beforeSet, kilograms: nil)!
-precondition(!weightJournal.completeBodyMass(89.4, on: healthMassDay, captureID: UUID()))
-precondition(weightJournal.completeBodyMass(89.4, on: healthMassDay, captureID: capture))
-precondition(!weightJournal.completeBodyMass(91, on: healthMassDay, captureID: capture))
+weightJournal.bodyMassByDay?[healthMassDay] = WorkoutBodyMass(id: UUID(), kilograms: 89.4)
 beforeSet = weightJournal
 weightJournal.days[missingMassDay] = [pullUp]
 precondition(weightJournal.captureBodyMass(on: missingMassDay, comparedTo: beforeSet, kilograms: nil) != nil)
@@ -180,4 +177,47 @@ precondition(ExerciseHistory(exercise: dip, journal: persistedWeights).latest?.b
 weightJournal.removeExercise(pullUp.id, on: healthMassDay)
 precondition(weightJournal.bodyMass(on: healthMassDay) == nil)
 
-print("Journal checks passed")
+// A backup predating both optional weight snapshots and timed sessions.
+let oldBackup = Data(#"{"days":{},"notes":{"2026-12-10":"зал"},"templates":[]}"#.utf8)
+var timed = try JournalData.decodeJournal(oldBackup)
+precondition(timed.notes["2026-12-10"] == "зал")
+precondition(timed.activeWorkout == nil && timed.completedWorkouts == nil)
+let oldDays = try JournalData.decodeJournal(JSONEncoder().encode(weightJournal.days))
+precondition(oldDays.days[firstMassDay]?.first?.id == pullUp.id)
+
+let start = Date(timeIntervalSince1970: 1_700_000_000)
+func instant(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+func reload(_ journal: JournalData) throws -> JournalData {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try JSONEncoder().encode(journal).write(to: file, options: .atomic)
+    return try JournalData.decodeJournal(Data(contentsOf: file))
+}
+
+timed.toggleWorkout(on: firstMassDay, manualWeight: 78, at: start)
+let sessionID = timed.activeWorkout!.id
+timed = try reload(timed)
+precondition(timed.activeWorkout?.elapsed(at: instant(130.5)) == 130.5)
+timed.toggleWorkout(on: nextMassDay, manualWeight: nil, at: instant(130.5))
+timed = try reload(timed)
+precondition(timed.activeWorkout?.elapsed(at: instant(86400)) == 130.5)
+timed.toggleWorkout(on: nextMassDay, manualWeight: nil, at: instant(86400))
+timed = try reload(timed)
+timed.toggleWorkout(on: nextMassDay, manualWeight: nil, at: instant(86500))
+precondition(timed.finishWorkout(id: sessionID, manualWeight: 79, at: instant(86900)))
+timed = try reload(timed)
+precondition(!timed.finishWorkout(id: sessionID, manualWeight: nil, at: instant(86901)))
+precondition(timed.activeWorkout == nil && timed.completedWorkouts?.count == 1)
+let result = timed.completedWorkouts![0]
+precondition(result.day == firstMassDay && result.duration == 230.5 && result.kilograms == 78)
+
+timed.toggleWorkout(on: firstMassDay, manualWeight: nil, at: instant(87000))
+precondition(!timed.finishWorkout(id: sessionID, manualWeight: nil, at: instant(87001)))
+let secondID = timed.activeWorkout!.id
+precondition(timed.finishWorkout(id: secondID, manualWeight: 80, at: instant(87010)))
+precondition(timed.completedWorkouts?.count == 2 && timed.completedWorkouts?.last?.duration == 10)
+precondition(timed.completedWorkouts?.last?.kilograms == 80)
+var historical = persistedWeights
+historical.toggleWorkout(on: healthMassDay, manualWeight: 80, at: start)
+precondition(historical.activeWorkout?.kilograms == 89.4)
+print("Journal and workout checks passed")
