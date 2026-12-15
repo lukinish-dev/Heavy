@@ -33,7 +33,6 @@
 			<key>targets</key>
 			<array>
 				<string>000000000000000000000004</string>
-				<string>000000000000000000000014</string>
 			</array>
 		</dict>
 		<key>000000000000000000000002</key>
@@ -42,7 +41,6 @@
 			<array>
 				<string>000000000000000000000006</string>
 				<string>000000000000000000000003</string>
-				<string>000000000000000000000015</string>
 			</array>
 			<key>isa</key>
 			<string>PBXGroup</string>
@@ -54,7 +52,6 @@
 			<key>children</key>
 			<array>
 				<string>000000000000000000000007</string>
-				<string>000000000000000000000016</string>
 			</array>
 			<key>isa</key>
 			<string>PBXGroup</string>
@@ -230,7 +227,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>8</string>
+				<string>9</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
 				<string>YES</string>
 				<key>INFOPLIST_KEY_CFBundleDisplayName</key>
@@ -260,7 +257,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>8</string>
+				<string>9</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
 				<string>YES</string>
 				<key>INFOPLIST_KEY_CFBundleDisplayName</key>
@@ -305,149 +302,6 @@
 			<string>000000000000000000000012</string>
 			<key>isa</key>
 			<string>PBXBuildFile</string>
-		</dict>
-		<key>000000000000000000000014</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXNativeTarget</string>
-			<key>buildConfigurationList</key>
-			<string>000000000000000000000017</string>
-			<key>buildPhases</key>
-			<array>
-				<string>000000000000000000000018</string>
-			</array>
-			<key>buildRules</key>
-			<array/>
-			<key>dependencies</key>
-			<array>
-				<string>000000000000000000000019</string>
-			</array>
-			<key>name</key>
-			<string>PodhodUITests</string>
-			<key>productName</key>
-			<string>PodhodUITests</string>
-			<key>productReference</key>
-			<string>000000000000000000000016</string>
-			<key>productType</key>
-			<string>com.apple.product-type.bundle.ui-testing</string>
-		</dict>
-		<key>000000000000000000000015</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>Tests/WorkoutSwipeUITests.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>000000000000000000000016</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>explicitFileType</key>
-			<string>wrapper.cfbundle</string>
-			<key>path</key>
-			<string>PodhodUITests.xctest</string>
-			<key>sourceTree</key>
-			<string>BUILT_PRODUCTS_DIR</string>
-		</dict>
-		<key>000000000000000000000017</key>
-		<dict>
-			<key>isa</key>
-			<string>XCConfigurationList</string>
-			<key>buildConfigurations</key>
-			<array>
-				<string>00000000000000000000001A</string>
-				<string>00000000000000000000001B</string>
-			</array>
-			<key>defaultConfigurationIsVisible</key>
-			<string>0</string>
-			<key>defaultConfigurationName</key>
-			<string>Debug</string>
-		</dict>
-		<key>000000000000000000000018</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXSourcesBuildPhase</string>
-			<key>buildActionMask</key>
-			<string>2147483647</string>
-			<key>files</key>
-			<array>
-				<string>00000000000000000000001C</string>
-			</array>
-			<key>runOnlyForDeploymentPostprocessing</key>
-			<string>0</string>
-		</dict>
-		<key>000000000000000000000019</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXTargetDependency</string>
-			<key>target</key>
-			<string>000000000000000000000004</string>
-			<key>targetProxy</key>
-			<string>00000000000000000000001D</string>
-		</dict>
-		<key>00000000000000000000001A</key>
-		<dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Debug</string>
-			<key>buildSettings</key>
-			<dict>
-				<key>GENERATE_INFOPLIST_FILE</key>
-				<string>YES</string>
-				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
-				<string>com.podhod.workoutjournal.uitests</string>
-				<key>PRODUCT_NAME</key>
-				<string>$(TARGET_NAME)</string>
-				<key>TARGETED_DEVICE_FAMILY</key>
-				<string>1</string>
-				<key>TEST_TARGET_NAME</key>
-				<string>Podhod</string>
-			</dict>
-		</dict>
-		<key>00000000000000000000001B</key>
-		<dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Release</string>
-			<key>buildSettings</key>
-			<dict>
-				<key>GENERATE_INFOPLIST_FILE</key>
-				<string>YES</string>
-				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
-				<string>com.podhod.workoutjournal.uitests</string>
-				<key>PRODUCT_NAME</key>
-				<string>$(TARGET_NAME)</string>
-				<key>TARGETED_DEVICE_FAMILY</key>
-				<string>1</string>
-				<key>TEST_TARGET_NAME</key>
-				<string>Podhod</string>
-			</dict>
-		</dict>
-		<key>00000000000000000000001C</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-			<key>fileRef</key>
-			<string>000000000000000000000015</string>
-		</dict>
-		<key>00000000000000000000001D</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXContainerItemProxy</string>
-			<key>containerPortal</key>
-			<string>000000000000000000000001</string>
-			<key>proxyType</key>
-			<string>1</string>
-			<key>remoteGlobalIDString</key>
-			<string>000000000000000000000004</string>
-			<key>remoteInfo</key>
-			<string>Podhod</string>
 		</dict>
 	</dict>
 	<key>rootObject</key>

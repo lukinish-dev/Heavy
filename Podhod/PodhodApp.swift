@@ -2,7 +2,6 @@ import SwiftUI
 import Charts
 import UniformTypeIdentifiers
 import UIKit
-import UIKit.UIGestureRecognizerSubclass
 import Observation
 import Foundation
 
@@ -199,40 +198,6 @@ enum JournalDay {
 
     static func key(for date: Date) -> String { formatter.string(from: date) }
     static func date(for key: String) -> Date? { formatter.date(from: key) }
-}
-
-enum DayStep: Int {
-    case previous = -1, next = 1
-
-    func applying(to date: Date, calendar: Calendar = .current) -> Date {
-        calendar.date(byAdding: .day, value: rawValue, to: date) ?? date
-    }
-}
-
-// Use window coordinates so movement of the scroll view cannot change the measured path.
-struct DaySwipe {
-    private let origin: CGPoint
-    private var furthest: CGFloat = 0
-
-    init?(start: CGPoint, width: CGFloat) {
-        guard start.x > 32, start.x < width - 32 else { return nil }
-        origin = start
-    }
-
-    mutating func track(_ point: CGPoint) -> Bool {
-        let dx = point.x - origin.x
-        let dy = point.y - origin.y
-        if abs(dx) < 12 && abs(dy) < 12 && furthest == 0 { return true }
-        guard abs(dx) >= 2 * abs(dy), dx * furthest >= 0,
-              abs(dx) + 24 >= abs(furthest) else { return false }
-        if abs(dx) > abs(furthest) { furthest = dx }
-        return true
-    }
-
-    mutating func finish(at point: CGPoint) -> DayStep? {
-        guard track(point), abs(point.x - origin.x) >= 60 else { return nil }
-        return point.x < origin.x ? .next : .previous
-    }
 }
 
 struct WorkoutSession: Codable, Identifiable, Equatable {
@@ -613,9 +578,6 @@ struct JournalView: View {
     }
 
     @State private var date = Date()
-    @State private var swipeStep = DayStep.next
-    @State private var swipeCount = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sheet: Sheet?
     @State private var journal = JournalData()
     @State private var templateName = ""
@@ -831,7 +793,6 @@ struct JournalView: View {
                         .id(WorkoutScrollTarget.top)
                     Section {
                         workoutEntries
-                            .modifier(DaySlide(step: swipeStep, trigger: swipeCount))
                             .padding(.horizontal, 20)
                             .padding(.top, 18)
                             .padding(.bottom, 20)
@@ -843,13 +804,8 @@ struct JournalView: View {
                             }
                     }
                 }
-                .background {
-                    WorkoutSwipeObserver(enabled: focusedField == nil && pendingFocus == nil && sheet == nil) { step in
-                        guard focusedField == nil, pendingFocus == nil else { return }
-                        changeDay(step, animated: true)
-                    }
-                }
             }
+            .scrollIndicators(.hidden, axes: .vertical)
             .onChange(of: dayKey) {
                 proxy.scrollTo(WorkoutScrollTarget.top, anchor: .top)
             }
@@ -1018,10 +974,9 @@ struct JournalView: View {
         let dateFormat = Date.FormatStyle.dateTime.day().month(.wide)
             .locale(Locale(identifier: "ru_RU"))
         let controls = HStack(spacing: 0) {
-            dayArrow(.previous, icon: "chevron.left", label: "Предыдущий день")
+            dayArrow(-1, icon: "chevron.left", label: "Предыдущий день")
             Button(action: openCalendar) {
                 Text(date.formatted(dateFormat))
-                    .modifier(DaySlide(step: swipeStep, trigger: swipeCount))
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 12)
                     .frame(minWidth: 80, minHeight: 44)
@@ -1029,9 +984,8 @@ struct JournalView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(date.formatted(dateFormat.year()))
-            .accessibilityIdentifier("workout.date.\(dayKey)")
             .accessibilityHint("Открывает календарь")
-            dayArrow(.next, icon: "chevron.right", label: "Следующий день")
+            dayArrow(1, icon: "chevron.right", label: "Следующий день")
         }
         .padding(.horizontal, 4)
 
@@ -1254,18 +1208,10 @@ struct JournalView: View {
         update(list, for: key)
     }
 
-    private func changeDay(_ step: DayStep, animated: Bool = false) {
-        finishEditing()
-        date = step.applying(to: date)
-        if animated && !reduceMotion {
-            swipeStep = step
-            swipeCount += 1
-        }
-    }
-
-    private func dayArrow(_ step: DayStep, icon: String, label: String) -> some View {
+    private func dayArrow(_ step: Int, icon: String, label: String) -> some View {
         Button {
-            changeDay(step)
+            finishEditing()
+            date = Calendar.current.date(byAdding: .day, value: step, to: date) ?? date
         } label: {
             let arrow = Image(systemName: icon).frame(width: 44, height: 44)
             if usesFloatingWorkoutControls {
@@ -1945,109 +1891,6 @@ struct ExerciseEntry: View {
         .overlay {
             MuscleGroupMenuButton(selection: $muscle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
-private struct DaySlide: ViewModifier {
-    let step: DayStep
-    let trigger: Int
-
-    func body(content: Content) -> some View {
-        content.keyframeAnimator(initialValue: CGFloat.zero, trigger: trigger) { view, x in
-            view.offset(x: x)
-        } keyframes: { _ in
-            MoveKeyframe(CGFloat(step.rawValue) * 32)
-            CubicKeyframe(0, duration: 0.18)
-        }
-    }
-}
-
-// A discrete observer on the workout scroll view leaves its pan and control gestures intact.
-// Observe the viewport rather than just the cards so empty days can be swiped too.
-private struct WorkoutSwipeObserver: UIViewRepresentable {
-    let enabled: Bool
-    let onSwipe: (DayStep) -> Void
-
-    func makeUIView(context: Context) -> Marker {
-        let marker = Marker()
-        marker.isUserInteractionEnabled = false
-        return marker
-    }
-
-    func updateUIView(_ marker: Marker, context: Context) {
-        marker.onSwipe = onSwipe
-        marker.swipe.isEnabled = enabled
-    }
-
-    final class Marker: UIView {
-        var onSwipe: ((DayStep) -> Void)?
-        lazy var swipe: Recognizer = {
-            let recognizer = Recognizer(target: self, action: #selector(recognized))
-            recognizer.cancelsTouchesInView = false
-            recognizer.delaysTouchesEnded = false
-            return recognizer
-        }()
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            swipe.view?.removeGestureRecognizer(swipe)
-            guard window != nil else { return }
-            var parent = superview
-            while let view = parent {
-                if let scroll = view as? UIScrollView {
-                    scroll.addGestureRecognizer(swipe)
-                    return
-                }
-                parent = view.superview
-            }
-        }
-
-        @objc private func recognized() {
-            if let step = swipe.step { onSwipe?(step) }
-        }
-    }
-
-    final class Recognizer: UIGestureRecognizer {
-        private var path: DaySwipe?
-        private(set) var step: DayStep?
-
-        override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
-        override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
-
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard path == nil, touches.count == 1, let touch = touches.first,
-                  let window = view?.window else { state = .failed; return }
-            var hit = touch.view
-            while let candidate = hit, candidate !== view {
-                if candidate is UIControl || candidate is UITextInput { state = .failed; return }
-                hit = candidate.superview
-            }
-            path = DaySwipe(start: touch.location(in: window), width: window.bounds.width)
-            if path == nil { state = .failed }
-        }
-
-        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard let touch = touches.first, path?.track(touch.location(in: nil)) == true else {
-                state = .failed
-                return
-            }
-        }
-
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard let touch = touches.first else { state = .failed; return }
-            step = path?.finish(at: touch.location(in: nil))
-            state = step == nil ? .failed : .recognized
-        }
-
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-            state = .failed
-        }
-
-        override func reset() {
-            super.reset()
-            path = nil
-            step = nil
         }
     }
 }

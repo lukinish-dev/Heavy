@@ -522,46 +522,4 @@ oldMove = try reload(oldMove)
 precondition(oldMove.firstCompletion(on: targetDay) == visibleMove && oldMove.completions(on: targetDay).count == 2)
 precondition(oldMove.currentWorkout == nil && !oldMove.workoutDays.contains(workoutKey))
 precondition(oldMove.days[targetDay] == beforeOldMove.days[workoutKey])
-
-// Feed full paths, including the final position, to the same classifier used by the scroll view.
-func swipe(_ points: [(CGFloat, CGFloat)], startX: CGFloat = 195) -> DayStep? {
-    guard var gesture = DaySwipe(start: CGPoint(x: startX, y: 0), width: 390),
-          let end = points.last else { return nil }
-    for (x, y) in points.dropLast() {
-        guard gesture.track(CGPoint(x: startX + x, y: y)) else { return nil }
-    }
-    return gesture.finish(at: CGPoint(x: startX + end.0, y: end.1))
-}
-
-precondition(swipe([(-15, 2), (-75, 12), (-150, 17)]) == .next)
-precondition(swipe([(160, -15)]) == .previous)
-precondition(swipe([(-55, 1)]) == nil)
-precondition(swipe([(85, 2), (25, 0), (120, 0)]) == nil)
-precondition(swipe([(-80, 5), (95, 4)]) == nil)
-precondition(swipe([(3, 18), (155, 20)]) == nil)
-precondition(swipe([(-90, -100)]) == nil)
-precondition(swipe([(120, 0)], startX: 10) == nil)
-precondition(swipe([(-120, 0)], startX: 372) == nil)
-for dy in stride(from: -1200, through: 1200, by: 20) {
-    precondition(swipe([(CGFloat(dy) * 0.3, CGFloat(dy))]) == nil)
-}
-
-var navigation = JournalData()
-let jan31 = JournalDay.date(for: "2026-01-31")!
-navigation.days["2026-01-31"] = (1...35).map {
-    Exercise(name: "Тяга \($0)", sets: [eighty, ninety])
-}
-navigation.days["2026-02-02"] = [pullUp]
-navigation.days["2026-01-31"]?[0].sets[0].weight = "86"
-precondition(navigation.startWorkout(on: "2026-01-31", manualWeight: 78, at: start))
-let runningTimer = navigation.currentWorkout!
-let feb1 = swipe([(-160, 10)])!.applying(to: jan31)
-precondition(JournalDay.key(for: feb1) == "2026-02-01" && navigation.days[JournalDay.key(for: feb1)] == nil)
-let feb2 = DayStep.next.applying(to: feb1)
-precondition(navigation.days[JournalDay.key(for: feb2)] == [pullUp])
-navigation = try reload(navigation)
-let back = swipe([(90, -3)])!.applying(to: DayStep.previous.applying(to: feb2))
-precondition(back == jan31 && navigation.currentWorkout == runningTimer)
-precondition(navigation.currentWorkout?.day == "2026-01-31" && runningTimer.elapsed(at: instant(120)) == 120)
-precondition(navigation.days[JournalDay.key(for: back)]?.first?.sets.first?.weight == "86")
-print("Journal, history, workouts, calendar, exercises and day swipes passed")
+print("Journal, history, workouts, calendar, exercises and workout moves passed")
