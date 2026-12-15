@@ -88,19 +88,77 @@ struct Exercise: Codable, Identifiable {
     var sets: [LiftSet] = []
     var bodyweight: Bool? = nil
     var muscle: String? = nil
+    // Older journal entries use their workout day for ordering.
+    var lastUsedAt: Date? = Date()
 
     var muscleGroup: MuscleGroup {
         muscle.flatMap(MuscleGroup.init(rawValue:)) ?? .other
     }
 
-    var nameKey: String {
+    var nameKey: String { Self.nameKey(for: name) }
+
+    static func nameKey(for name: String) -> String {
         name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
                      locale: Locale(identifier: "ru_RU"))
     }
 
+    mutating func rename(to title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != name else { return false }
+        name = trimmed
+        lastUsedAt = Date()
+        return true
+    }
+
     var templateCopy: Exercise {
         Exercise(name: name, bodyweight: bodyweight, muscle: muscle)
+    }
+}
+
+struct ExerciseSuggestion: Identifiable {
+    let id: String
+    let name: String
+    let bodyweight: Bool
+    let muscle: String?
+
+    init(name: String, bodyweight: Bool, muscle: String?) {
+        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = Exercise.nameKey(for: name)
+        self.bodyweight = bodyweight
+        self.muscle = muscle
+    }
+
+    func makeExercise() -> Exercise {
+        Exercise(name: name, bodyweight: bodyweight, muscle: muscle)
+    }
+}
+
+struct ExerciseCatalog {
+    private let saved: [ExerciseSuggestion]
+
+    init(journal: JournalData) {
+        // Use committed cards as the local catalog. Renames and restores cannot leave stale drafts.
+        let exercises = journal.days.keys.sorted(by: >).flatMap {
+            journal.days[$0, default: []].reversed()
+        }.sorted { ($0.lastUsedAt ?? .distantPast) > ($1.lastUsedAt ?? .distantPast) }
+        var seen = Set<String>()
+        saved = exercises.compactMap { exercise in
+            let item = ExerciseSuggestion(name: exercise.name, bodyweight: exercise.bodyweight == true,
+                                          muscle: exercise.muscle)
+            guard !item.id.isEmpty, seen.insert(item.id).inserted else { return nil }
+            return item
+        }
+    }
+
+    func suggestions(for text: String, group: MuscleGroup) -> (used: [ExerciseSuggestion], standard: [ExerciseSuggestion]) {
+        let query = Exercise.nameKey(for: text)
+        let used = query.isEmpty ? Array(saved.prefix(6)) : saved.filter { $0.id.contains(query) }
+        let visible = Set(used.map(\.id))
+        let standard = group.suggestions.map {
+            ExerciseSuggestion(name: $0.name, bodyweight: $0.bodyweight, muscle: group.rawValue)
+        }.filter { !visible.contains($0.id) && (query.isEmpty || $0.id.contains(query)) }
+        return (used, standard)
     }
 }
 
@@ -478,7 +536,6 @@ struct JournalView: View {
 
     @State private var date = Date()
     @State private var sheet: Sheet?
-    @State private var name = ""
     @State private var journal = JournalData()
     @State private var templateName = ""
     @State private var historyExercise: Exercise?
@@ -670,7 +727,6 @@ struct JournalView: View {
 
     @ViewBuilder private var addExerciseButton: some View {
         let control = Button {
-            name = ""
             sheet = .exercise
         } label: {
             Label("Упражнение", systemImage: "plus")
@@ -796,12 +852,10 @@ struct JournalView: View {
                 }
             }
         case .exercise:
-            ExerciseEntry(name: $name, accent: accent) { muscle, bodyweight in
-                let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty else { return nil }
-                let candidate = Exercise(name: title, bodyweight: bodyweight, muscle: muscle)
+            ExerciseEntry(catalog: ExerciseCatalog(journal: journal), accent: accent) { choice in
+                guard !choice.id.isEmpty else { return nil }
                 var updated = journal
-                updated.days[dayKey, default: []].append(candidate)
+                updated.days[dayKey, default: []].append(choice.makeExercise())
                 if save(updated, reportError: false) {
                     sheet = nil
                     return nil
@@ -1133,10 +1187,10 @@ struct JournalView: View {
     private func commitName(_ field: Field) {
         guard case .name(let day, let id) = field,
               let draft = nameDrafts.removeValue(forKey: field),
-              let current = journal.days[day]?.first(where: { $0.id == id }) else { return }
-        let title = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, title != current.name else { return }
-        editExercise(id, on: day) { $0.name = title }
+              var exercises = journal.days[day],
+              let index = exercises.firstIndex(where: { $0.id == id }),
+              exercises[index].rename(to: draft) else { return }
+        update(exercises, for: day)
     }
 
     private func setField(_ field: WritableKeyPath<LiftSet, String>, set: LiftSet,
@@ -1684,43 +1738,63 @@ private struct MuscleGroupMenuButton: UIViewRepresentable {
 }
 
 struct ExerciseEntry: View {
-    @Binding var name: String
+    let catalog: ExerciseCatalog
     let accent: Color
-    let add: (String, Bool) -> String?
+    let add: (ExerciseSuggestion) -> String?
+    @State private var name = ""
     @State private var muscle = MuscleGroup.chest
     @State private var bodyweight = false
     @State private var error: String?
-    @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
 
-    private var canAdd: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var entered: ExerciseSuggestion {
+        ExerciseSuggestion(name: name, bodyweight: bodyweight, muscle: muscle.rawValue)
+    }
+
+    private func choices(_ items: [ExerciseSuggestion]) -> some View {
+        ForEach(items) { item in
+            Button {
+                error = add(item)
+            } label: {
+                HStack(spacing: 12) {
+                    MuscleGroupIcon(group: item.muscle.flatMap(MuscleGroup.init(rawValue:)) ?? .other)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.name)
+                        if item.bodyweight {
+                            Text("С собственным весом")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "plus")
+                        .foregroundStyle(accent)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     var body: some View {
+        let results = catalog.suggestions(for: name, group: muscle)
         NavigationStack {
             Form {
-                TextField("Например, присед", text: $name)
-                    .focused($focused)
+                TextField("Название или поиск", text: $name)
                     .submitLabel(.done)
-                    .onSubmit { error = add(muscle.rawValue, bodyweight) }
+                    .onSubmit { error = add(entered) }
                 muscleGroupMenu
                 Toggle("С собственным весом", isOn: $bodyweight)
-                Section("Стандартные упражнения") {
-                    let suggestions = muscle.suggestions
-                    ForEach(suggestions.indices, id: \.self) { index in
-                        let suggestion = suggestions[index]
-                        Button {
-                            name = suggestion.name
-                            bodyweight = suggestion.bodyweight
-                            error = add(muscle.rawValue, bodyweight)
-                        } label: {
-                            Text(suggestion.name)
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                if !results.used.isEmpty {
+                    Section(entered.id.isEmpty ? "Недавние" : "Из моих тренировок") {
+                        choices(results.used)
+                    }
+                }
+                if !results.standard.isEmpty {
+                    Section("Стандартные упражнения") {
+                        choices(results.standard)
                     }
                 }
             }
@@ -1740,9 +1814,9 @@ struct ExerciseEntry: View {
                         .foregroundStyle(accent)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Добавить") { error = add(muscle.rawValue, bodyweight) }
-                        .foregroundStyle(canAdd ? accent : Color.secondary)
-                        .disabled(!canAdd)
+                    Button("Добавить") { error = add(entered) }
+                        .foregroundStyle(entered.id.isEmpty ? Color.secondary : accent)
+                        .disabled(entered.id.isEmpty)
                 }
             }
         }

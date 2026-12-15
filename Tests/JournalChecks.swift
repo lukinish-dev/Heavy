@@ -380,4 +380,69 @@ precondition(fixedDuplicate.days[workoutKey]?.first?.sets.map(\.id) == savedExer
 var invalidEdit = fixedDuplicate
 invalidEdit.completedWorkouts?[0].status = nil
 precondition(!invalidEdit.isValidWorkoutUpdate(from: imported))
-print("Journal, history, workout transitions, calendar, cards and time edits passed")
+
+// Older cards have no usage timestamp. The newest workout supplies the spelling.
+precondition(savedExercise.lastUsedAt == nil)
+let oldCatalog = ExerciseCatalog(journal: savedJournal)
+let oldMatches = oldCatalog.suggestions(for: "  Жим    лёжа ", group: .legs).used
+precondition(oldMatches.map(\.name) == ["Жим лёжа"])
+precondition(ExerciseHistory(exercise: oldMatches[0].makeExercise(), journal: savedJournal).points.count == 3)
+
+// A committed name change replaces the draft. Reload before searching from another day.
+let hammerName = "Жим в хаммере на низ"
+var customJournal = JournalData()
+let customDay = "2026-03-10"
+let followingDay = "2026-03-11"
+var customCard = ExerciseSuggestion(name: "Черновик", bodyweight: false, muscle: "Грудь").makeExercise()
+customCard.sets = [LiftSet(weight: "75", reps: "8")]
+customJournal.days[customDay] = [customCard]
+precondition(customJournal.days[customDay]![0].rename(to: "  \(hammerName)  "))
+precondition(!customJournal.days[customDay]![0].rename(to: "   "))
+precondition(customJournal.startWorkout(on: customDay, manualWeight: nil, at: start))
+precondition(customJournal.finishWorkout(id: customJournal.currentWorkout!.id, manualWeight: nil, at: instant(300)))
+customJournal = try reload(customJournal)
+let catalog = ExerciseCatalog(journal: customJournal)
+precondition(catalog.suggestions(for: "   ", group: .back).used.map(\.name) == [hammerName])
+precondition(catalog.suggestions(for: "черновик", group: .chest).used.isEmpty)
+let hits = catalog.suggestions(for: "  ХаМмЕр ", group: .legs).used
+precondition(hits.count == 1 && hits[0].name == hammerName)
+precondition(catalog.suggestions(for: "в\t ХАММЕРЕ    на", group: .back).used.count == 1)
+let picked = hits[0].makeExercise()
+precondition(picked.id != customCard.id && picked.sets.isEmpty && picked.muscleGroup == .chest)
+let priorJournal = customJournal
+customJournal.days[followingDay, default: []].append(picked)
+precondition(!customJournal.introducesDuplicates(comparedTo: priorJournal))
+customJournal = try reload(customJournal)
+let continued = ExerciseHistory(exercise: picked, journal: customJournal)
+precondition(continued.latest?.source.id == customCard.sets.first?.id && continued.latest?.value == 95)
+let repeated = ExerciseCatalog(journal: customJournal).suggestions(for: "хаммер", group: .chest)
+precondition(repeated.used.count == 1 && repeated.standard.isEmpty)
+var duplicateAttempt = customJournal
+duplicateAttempt.days[followingDay]?.append(hits[0].makeExercise())
+precondition(duplicateAttempt.introducesDuplicates(comparedTo: customJournal))
+
+// Exact keys deduplicate variants, while related names stay independent.
+let hammerHigh = "Жим в хаммере на верх"
+customJournal.days["2026-03-12"] = [
+    Exercise(name: "Жим  В Хаммере на низ", lastUsedAt: instant(10)),
+    Exercise(name: hammerHigh, lastUsedAt: instant(12)),
+    Exercise(name: " \t ", lastUsedAt: instant(13))
+]
+let both = ExerciseCatalog(journal: customJournal).suggestions(for: "хаммер", group: .chest).used
+precondition(Set(both.map(\.name)) == [hammerName, hammerHigh])
+precondition(ExerciseHistory(exercise: both.first { $0.name == hammerHigh }!.makeExercise(),
+                             journal: customJournal).days.isEmpty)
+
+// Recent and built-in choices never repeat the same key. Full search goes beyond the recent list.
+let pullCatalog = ExerciseCatalog(journal: persistedWeights)
+let pullResults = pullCatalog.suggestions(for: "подтяг", group: .back)
+precondition(pullResults.used.count == 1 && pullResults.standard.isEmpty)
+let newPull = pullResults.used[0].makeExercise()
+precondition(newPull.bodyweight == true && ExerciseHistory(exercise: newPull, journal: persistedWeights).points.count == 5)
+var many = JournalData()
+many.days[customDay] = (1...9).map { Exercise(name: "Вариант \($0)", lastUsedAt: instant(Double($0))) }
+let manyCatalog = ExerciseCatalog(journal: many)
+let recents = manyCatalog.suggestions(for: "", group: .chest).used
+precondition(recents.count == 6 && recents.first?.name == "Вариант 9")
+precondition(manyCatalog.suggestions(for: "вариант 1", group: .other).used.first?.name == "Вариант 1")
+print("Journal, history, workouts, calendar, cards, time edits and exercise suggestions passed")
