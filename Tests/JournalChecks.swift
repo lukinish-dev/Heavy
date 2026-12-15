@@ -341,11 +341,11 @@ let originalResult = calendarJournal.firstCompletion(on: workoutKey)!
 let evening = localTime(18, 20)
 let eveningEnd = localTime(19, 35)
 var correction = calendarJournal
-precondition(!correction.editTime(of: originalResult, start: evening, end: evening))
-precondition(!correction.editTime(of: originalResult, start: evening, end: evening.addingTimeInterval(30)))
-precondition(!correction.editTime(of: originalResult, start: eveningEnd, end: evening))
+precondition((try? correction.editTime(of: originalResult, start: evening, end: evening)) == nil)
+precondition((try? correction.editTime(of: originalResult, start: evening, end: evening.addingTimeInterval(30))) == nil)
+precondition((try? correction.editTime(of: originalResult, start: eveningEnd, end: evening)) == nil)
 precondition(correction.completedWorkouts == calendarJournal.completedWorkouts)
-precondition(correction.editTime(of: originalResult, start: evening, end: eveningEnd))
+_ = try correction.editTime(of: originalResult, start: evening, end: eveningEnd)
 precondition(correction.isValidWorkoutUpdate(from: calendarJournal))
 correction = try reload(correction)
 let corrected = correction.firstCompletion(on: workoutKey)!
@@ -356,11 +356,11 @@ precondition(corrected.retimed(start: evening, end: localTime(19, 20))?.duration
 precondition(corrected.id == workoutID && corrected.kilograms == originalResult.kilograms)
 precondition(corrected.status == .completed && !correction.canStart(on: workoutKey))
 precondition(!correction.startWorkout(on: workoutKey, manualWeight: nil, at: eveningEnd))
-precondition(!correction.editTime(of: originalResult, start: evening, end: eveningEnd))
+precondition((try? correction.editTime(of: originalResult, start: evening, end: eveningEnd)) == nil)
 
 let midnightEnd = localTime(0, 25, nextDay: true)
 let beforeMidnightEdit = correction
-precondition(correction.editTime(of: corrected, start: localTime(23, 45), end: midnightEnd))
+_ = try correction.editTime(of: corrected, start: localTime(23, 45), end: midnightEnd)
 precondition(correction.isValidWorkoutUpdate(from: beforeMidnightEdit))
 correction = try reload(correction)
 let overnight = correction.firstCompletion(on: workoutKey)!
@@ -370,8 +370,8 @@ precondition(!correction.workoutDays.contains("2025-02-16") && !correction.canSt
 
 // Editing past a later legacy duplicate must not cause that duplicate to take over.
 var fixedDuplicate = imported
-precondition(!fixedDuplicate.editTime(of: later, start: evening, end: eveningEnd))
-precondition(fixedDuplicate.editTime(of: originalResult, start: evening, end: eveningEnd))
+precondition((try? fixedDuplicate.editTime(of: later, start: evening, end: eveningEnd)) == nil)
+_ = try fixedDuplicate.editTime(of: originalResult, start: evening, end: eveningEnd)
 precondition(fixedDuplicate.isValidWorkoutUpdate(from: imported))
 fixedDuplicate = try reload(fixedDuplicate)
 precondition(fixedDuplicate.firstCompletion(on: workoutKey) == corrected)
@@ -445,4 +445,81 @@ let manyCatalog = ExerciseCatalog(journal: many)
 let recents = manyCatalog.suggestions(for: "", group: .chest).used
 precondition(recents.count == 6 && recents.first?.name == "Вариант 9")
 precondition(manyCatalog.suggestions(for: "вариант 1", group: .other).used.first?.name == "Вариант 1")
-print("Journal, history, workouts, calendar, cards, time edits and exercise suggestions passed")
+
+// Move the complete, saved workout across a month boundary using local clock time.
+let targetDay = "2025-03-01"
+let targetStart = JournalDay.date(for: targetDay)!.addingTimeInterval(15 * 60)
+let targetEnd = targetStart.addingTimeInterval(87 * 60)
+var sourceJournal = beforeMidnightEdit
+sourceJournal.notes[workoutKey] = "Темп 3–1"
+sourceJournal.bodyMassByDay = [workoutKey: WorkoutBodyMass(id: UUID(), kilograms: 77.5)]
+sourceJournal.days[workoutKey]?.append(pullUp)
+let sourceHistory = ExerciseHistory(exercise: savedExercise, journal: sourceJournal)
+var movedJournal = sourceJournal
+let movedWorkout = try movedJournal.editTime(of: corrected, start: targetStart, end: targetEnd)
+precondition(movedWorkout.day == targetDay && movedWorkout.id == corrected.id)
+precondition(movedWorkout.status == .completed && movedWorkout.kilograms == corrected.kilograms)
+precondition(movedWorkout.startedAt == targetStart && movedWorkout.endedAt == targetEnd)
+precondition(movedWorkout.duration == 5220 && movedWorkout.intervalText == "00:15–01:42")
+precondition(movedJournal.isValidWorkoutUpdate(from: sourceJournal))
+precondition(!movedJournal.introducesDuplicates(comparedTo: sourceJournal))
+movedJournal = try reload(movedJournal)
+precondition(movedJournal.firstCompletion(on: workoutKey) == nil && movedJournal.days[workoutKey] == nil)
+precondition(movedJournal.notes[workoutKey] == nil && movedJournal.bodyMassByDay?[workoutKey] == nil)
+precondition(movedJournal.firstCompletion(on: targetDay) == movedWorkout)
+precondition(movedJournal.days[targetDay] == sourceJournal.days[workoutKey])
+precondition(movedJournal.notes[targetDay] == sourceJournal.notes[workoutKey])
+precondition(movedJournal.bodyMassByDay?[targetDay] == sourceJournal.bodyMassByDay?[workoutKey])
+precondition(movedJournal.workoutDays == sourceJournal.workoutDays.subtracting([workoutKey]).union([targetDay]))
+precondition(movedJournal.canStart(on: workoutKey) && !movedJournal.canStart(on: targetDay))
+let movedHistory = ExerciseHistory(exercise: savedExercise, journal: movedJournal)
+precondition(movedHistory.points.map(\.source) == sourceHistory.points.map(\.source))
+precondition(movedHistory.latest?.date == JournalDay.date(for: targetDay))
+precondition(ExerciseHistory(exercise: pullUp, journal: movedJournal).latest?.bodyMass == 77.5)
+var partialMove = movedJournal
+partialMove.days = sourceJournal.days
+precondition(!partialMove.isValidWorkoutUpdate(from: sourceJournal))
+
+// Editing the end alone can cross midnight without creating a second calendar mark.
+var endOnly = sourceJournal
+let extended = try endOnly.editTime(of: corrected, start: corrected.startedAt, end: midnightEnd)
+precondition(extended.day == workoutKey && extended.duration == 21900)
+precondition(endOnly.days == sourceJournal.days && endOnly.workoutDays == sourceJournal.workoutDays)
+precondition(endOnly.isValidWorkoutUpdate(from: sourceJournal))
+let beforeClockEdit = endOnly
+let clockEdit = try endOnly.editTime(of: extended, start: localTime(19, 0), end: localTime(20, 0))
+precondition(clockEdit.day == workoutKey && clockEdit.duration == 3600)
+precondition(endOnly.isValidWorkoutUpdate(from: beforeClockEdit))
+precondition(endOnly.days == sourceJournal.days && endOnly.workoutDays == sourceJournal.workoutDays)
+
+// Occupied legacy, active, and completed days reject the whole operation before any mutation.
+func checkOccupied(_ original: JournalData, _ key: String) throws {
+    let date = JournalDay.date(for: key)!
+    var attempt = original
+    do {
+        _ = try attempt.editTime(of: corrected, start: date, end: date.addingTimeInterval(3600))
+        preconditionFailure("An occupied workout was overwritten")
+    } catch WorkoutTimeError.occupied {
+        precondition(WorkoutTimeError.occupied.localizedDescription == "На эту дату уже записана тренировка")
+    }
+    precondition(attempt == original)
+}
+try checkOccupied(sourceJournal, anotherKey)
+var occupied = sourceJournal
+precondition(occupied.startWorkout(on: targetDay, manualWeight: 78, at: targetStart))
+try checkOccupied(occupied, targetDay)
+precondition(occupied.finishWorkout(id: occupied.currentWorkout!.id, manualWeight: 78, at: targetEnd))
+try checkOccupied(occupied, targetDay)
+
+// Legacy duplicates must move intact, without reviving a stale timer on either date.
+var oldMove = fixedDuplicate
+oldMove.days[workoutKey]?.append(savedExercise.templateCopy)
+let beforeOldMove = oldMove
+let visibleMove = try oldMove.editTime(of: corrected, start: targetStart, end: targetEnd)
+precondition(oldMove.isValidWorkoutUpdate(from: beforeOldMove))
+precondition(!oldMove.introducesDuplicates(comparedTo: beforeOldMove))
+oldMove = try reload(oldMove)
+precondition(oldMove.firstCompletion(on: targetDay) == visibleMove && oldMove.completions(on: targetDay).count == 2)
+precondition(oldMove.currentWorkout == nil && !oldMove.workoutDays.contains(workoutKey))
+precondition(oldMove.days[targetDay] == beforeOldMove.days[workoutKey])
+print("Journal, history, workouts, calendar, exercises and workout moves passed")

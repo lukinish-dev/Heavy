@@ -76,13 +76,13 @@ enum MuscleGroup: String, CaseIterable {
     }
 }
 
-struct LiftSet: Codable, Identifiable {
+struct LiftSet: Codable, Identifiable, Equatable {
     var id = UUID()
     var weight = ""
     var reps = ""
 }
 
-struct Exercise: Codable, Identifiable {
+struct Exercise: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
     var sets: [LiftSet] = []
@@ -162,13 +162,13 @@ struct ExerciseCatalog {
     }
 }
 
-struct TrainingTemplate: Codable, Identifiable {
+struct TrainingTemplate: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
     var exercises: [Exercise]
 }
 
-struct WorkoutBodyMass: Codable {
+struct WorkoutBodyMass: Codable, Equatable {
     let id: UUID
     var kilograms: Double?
 
@@ -202,7 +202,7 @@ enum JournalDay {
 
 struct WorkoutSession: Codable, Identifiable, Equatable {
     let id: UUID
-    let day: String
+    var day: String
     let startedAt: Date
     let kilograms: Double?
     var runningSince: Date?
@@ -215,7 +215,7 @@ struct WorkoutSession: Codable, Identifiable, Equatable {
 
 struct CompletedWorkout: Codable, Identifiable, Equatable {
     let id: UUID
-    let day: String
+    var day: String
     let startedAt: Date
     let endedAt: Date
     let duration: TimeInterval
@@ -259,13 +259,29 @@ struct CompletedWorkout: Codable, Identifiable, Equatable {
               end > start else { return nil }
         if calendar.isDate(start, equalTo: startedAt, toGranularity: .minute),
            calendar.isDate(end, equalTo: endedAt, toGranularity: .minute) { return self }
-        return CompletedWorkout(id: id, day: day, startedAt: start, endedAt: end,
+        // Old timers could start while a different journal date was selected.
+        // Leave that association alone for clock-only and end-only corrections.
+        let startDay = JournalDay.key(for: start)
+        let destination = startDay == JournalDay.key(for: startedAt) ? day : startDay
+        return CompletedWorkout(id: id, day: destination, startedAt: start, endedAt: end,
                                 duration: end.timeIntervalSince(start), kilograms: kilograms,
-                                originalEndedAt: originalEndedAt ?? endedAt)
+                                status: status, originalEndedAt: originalEndedAt ?? endedAt)
     }
 }
 
-struct JournalData: Codable {
+enum WorkoutTimeError: LocalizedError {
+    case occupied, invalid, saveFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .occupied: "На эту дату уже записана тренировка"
+        case .invalid: "Проверьте время начала и окончания тренировки."
+        case .saveFailed: "Не удалось сохранить время"
+        }
+    }
+}
+
+struct JournalData: Codable, Equatable {
     var days: [String: [Exercise]] = [:]
     var notes: [String: String] = [:]
     var templates: [TrainingTemplate] = []
@@ -334,12 +350,33 @@ struct JournalData: Codable {
         return true
     }
 
-    mutating func editTime(of workout: CompletedWorkout, start: Date, end: Date) -> Bool {
-        guard firstCompletion(on: workout.day) == workout,
-              let index = completedWorkouts?.firstIndex(of: workout),
-              let changed = workout.retimed(start: start, end: end), changed != workout else { return false }
-        completedWorkouts?[index] = changed
-        return true
+    mutating func editTime(of workout: CompletedWorkout, start: Date, end: Date) throws -> CompletedWorkout {
+        let source = workout.day
+        guard firstCompletion(on: source) == workout,
+              var results = completedWorkouts, let index = results.firstIndex(of: workout),
+              let changed = workout.retimed(start: start, end: end), changed != workout else {
+            throw WorkoutTimeError.invalid
+        }
+        let target = changed.day
+        if target != source {
+            guard !workoutDays.contains(target), notes[target] == nil, bodyMassByDay?[target] == nil else {
+                throw WorkoutTimeError.occupied
+            }
+
+            days[target] = days.removeValue(forKey: source)
+            notes[target] = notes.removeValue(forKey: source)
+            if let mass = bodyMassByDay?.removeValue(forKey: source) {
+                bodyMassByDay?[target] = mass
+            }
+            // Keep legacy duplicate finishes and any shadowed timer under the same day.
+            for i in results.indices where results[i].day == source {
+                results[i].day = target
+            }
+            if activeWorkout?.day == source { activeWorkout?.day = target }
+        }
+        results[index] = changed
+        completedWorkouts = results
+        return changed
     }
 
     // Only the active session can finish. A correction can change one visible result.
@@ -349,11 +386,13 @@ struct JournalData: Codable {
         let after = completedWorkouts ?? []
         if before != after {
             if before.count == after.count {
-                guard activeWorkout == previous.activeWorkout,
-                      let index = before.indices.first(where: { before[$0] != after[$0] }) else { return false }
+                guard let index = before.indices.first(where: { before[$0] != after[$0] }),
+                      let original = previous.firstCompletion(on: before[index].day),
+                      let edited = firstCompletion(on: after[index].day) else { return false }
                 var expected = previous
-                return expected.editTime(of: before[index], start: after[index].startedAt, end: after[index].endedAt)
-                    && expected.completedWorkouts == completedWorkouts
+                guard (try? expected.editTime(of: original, start: edited.startedAt, end: edited.endedAt)) != nil
+                else { return false }
+                return expected == self
             }
             guard let session = previous.currentWorkout, activeWorkout == nil,
                   after.count == before.count + 1, after.starts(with: before),
@@ -399,6 +438,10 @@ struct JournalData: Codable {
     func introducesDuplicates(comparedTo previous: JournalData) -> Bool {
         for (day, exercises) in days {
             let old = previous.days[day] ?? []
+            // A whole-day move preserves any pre-existing duplicate cards verbatim.
+            if old.isEmpty, let result = firstCompletion(on: day),
+               let source = previous.completedWorkouts?.first(where: { $0.id == result.id })?.day,
+               days[source] == nil, previous.days[source] == exercises { continue }
             let oldNames = Dictionary(grouping: old, by: \.nameKey)
             let oldIDs = Dictionary(grouping: old, by: \.id)
             if Dictionary(grouping: exercises, by: \.nameKey).contains(where: {
@@ -847,8 +890,16 @@ struct JournalView: View {
             if let workout = journal.firstCompletion(on: dayKey) {
                 WorkoutTimeEditor(workout: workout) { start, end in
                     var updated = journal
-                    return updated.editTime(of: workout, start: start, end: end)
-                        && save(updated, reportError: false)
+                    let edited = try updated.editTime(of: workout, start: start, end: end)
+                    guard save(updated, reportError: false) else { throw WorkoutTimeError.saveFailed }
+                    if edited.day != workout.day {
+                        date = edited.startedAt
+                        exerciseCardCollapse.openWorkout(on: edited.day, in: updated)
+                        if undo?.key == edited.day {
+                            undoTimer?.cancel()
+                            undo = nil
+                        }
+                    }
                 }
             }
         case .exercise:
@@ -1845,13 +1896,13 @@ struct ExerciseEntry: View {
 
 private struct WorkoutTimeEditor: View {
     let workout: CompletedWorkout
-    let save: (Date, Date) -> Bool
+    let save: (Date, Date) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var start: Date
     @State private var end: Date
-    @State private var saveFailed = false
+    @State private var error: String?
 
-    init(workout: CompletedWorkout, save: @escaping (Date, Date) -> Bool) {
+    init(workout: CompletedWorkout, save: @escaping (Date, Date) throws -> Void) {
         self.workout = workout
         self.save = save
         _start = State(initialValue: workout.startedAt)
@@ -1887,13 +1938,21 @@ private struct WorkoutTimeEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") {
-                        if save(start, end) { dismiss() } else { saveFailed = true }
+                        do {
+                            try save(start, end)
+                            dismiss()
+                        } catch let failure {
+                            error = failure.localizedDescription
+                        }
                     }
                     .disabled(preview == nil || preview == workout)
                 }
             }
-            .alert("Не удалось сохранить время", isPresented: $saveFailed) {
-                Button("OK") {}
+            .alert(error ?? "", isPresented: Binding(
+                get: { error != nil },
+                set: { if !$0 { error = nil } }
+            )) {
+                Button("OK") { error = nil }
             }
         }
     }
